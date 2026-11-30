@@ -15,7 +15,7 @@ Models run where you decide, are driven over MCP, REST or a web page, and every 
 
 ---
 
-## 🧭 Overview
+## Overview
 
 An installable software module that transforms a standard host machine into a dedicated AI Node.
 
@@ -26,14 +26,14 @@ This module manages the full lifecycle of local AI models (starting, stopping, a
 | 🔌 **Model Context Protocol (MCP)** | Integrates seamlessly with compatible orchestrators and client environments (such as Claude Desktop). |
 | 🖥️ **Node Web Dashboard ("Control Room")** | A localized web interface served directly by the node, designed to be embedded or accessed via external control panels. |
 
-### 🧱 Architecture & Ecosystem Role
+### Architecture & Ecosystem Role
 
 - **Independent & Modular:** Developed as a standalone, decoupled project, separate from orchestration frameworks or legacy applications.
 - **Ecosystem Ready:** Fully compatible with external launchers, agent systems, and multi-agent platforms, allowing them to leverage the node as a standardized computing target.
 
 ---
 
-## 📌 Status
+## Status
 First implementation (milestone M2): the node can load and stop model presets on GPUs, report status, hardware and sensors, and shut the machine down,
 through MCP, REST and a minimal web page. Parity with the existing NODE_B scripts is checked by tests ([docs/parity.md](docs/parity.md)).
 Feature-first, with a minimal safety floor: private IPv4 only by default, no shell, audit log, optional token (mandatory if you choose `network: any`).
@@ -43,7 +43,7 @@ See [docs/architecture.md](docs/architecture.md) for the design, the permission 
 
 ---
 
-## ⚡ Quick start (development)
+## Quick start (development)
 ```
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
@@ -53,7 +53,7 @@ The tests never read the machine they run on: `ainode doctor` and the service lo
 
 ---
 
-## 📦 Install: Windows or Linux?
+## Install: Windows or Linux?
 
 The code is the same; the installer depends on the system. Pick the line for yours. Each has an **online** way (a git clone, the machine needs internet for pip) and an **offline** way (a bundle with every Python package inside, for a machine without internet).
 
@@ -66,7 +66,7 @@ The offline Linux archive is chosen by the machine's Python version (`python3 --
 
 ---
 
-## 🐧 Install on a server (Debian/Ubuntu)
+## Install on a server (Debian/Ubuntu)
 ```
 git clone <this repository> ai-launcher-pro && cd ai-launcher-pro
 ./install.sh --dry-run          # prints every action and changes nothing (no root needed)
@@ -85,13 +85,13 @@ A new node starts in `read_only`: to load models, set `mode: operational` in `co
 
 ---
 
-## 🪟 Other operating systems
+## Other operating systems
 The node's main target is **Linux** (Debian/Ubuntu for the installer): models run in Docker with the host's device files, and the hardware is read from `/proc` and `/sys`. **Windows** is in alpha (see above and [README-WINDOWS.md](README-WINDOWS.md)): the node, its read tools and shutdown work; loading models there is not done yet. macOS is not supported and nothing has been run there.
 [docs/portability.md](docs/portability.md) is the feasibility and design note for them (a native engine runner instead of Docker, Vulkan on Windows, Metal on macOS, other workloads such as Stable Diffusion and speech, a phased plan, the security rules and the open questions); it is a plan, not an implementation. Ideas for going beyond launching models (the node as a controlled door to a desktop, a phone or a browser, from a reading of Windows-MCP, MacOS-MCP, Android-MCP and Web-Use) are analysis only, nothing built.
 
 ---
 
-## 🚀 Try it on a machine
+## Try it on a machine
 ```
 cp config.example.yaml config.yaml          # set bind (your LAN IPv4), a free port and the gpus device files
 # first run: the node needs at least one preset in presets/ (its live folder). Either start from the example ...
@@ -120,9 +120,9 @@ Actions: `profile_list`, `profile_load_start` (a job, follow it with `job_result
 
 ---
 
-## 📚 Reference
+## Reference
 
-### 🧠 CPU models, instruction sets and CPU monitoring
+### CPU models, instruction sets and CPU monitoring
 A node with **no GPU** is valid: a preset that lists `cpu` under `gpus` (and has an image for it) runs with `gpu: "cpu"`: no device files, no groups, `-ngl 0` and `--threads` (`cpu_threads`, default physical cores - 1, never more than the cores).
 The cpu is not a GPU slot: loading on it never stops a model on a GPU and the other way round; only one cpu model runs at a time unless the preset says `cpu_exclusive: false`.
 llama.cpp built for a newer instruction set **crashes on an older CPU without saying why**, so the node reads the CPU's flags from `/proc/cpuinfo` (it never runs probe code) and says it before starting anything:
@@ -136,7 +136,7 @@ A preset can give `images: {cpu: {baseline: ..., avx2: ..., avx512: ...}}`; the 
 
 **Public llama.cpp images:** `ghcr.io/ggml-org/llama.cpp:server`, `:full` and `:full-vulkan` keep the engine in `/app`, not where the node's own images do. Let the node find it: `image_engine_register` (any client with level 1) looks inside the image, checks that `llama-server` is there and remembers it in `engines.json` next to `config.yaml`; `image_engines` shows what each image uses. Or say it yourself in `config.yaml`: `engine_paths: {ghcr.io/ggml-org/llama.cpp:server: /app/llama-server}` (per image; the default is unchanged, and `config.yaml` wins over `engines.json`).
 
-### 🧪 Recipes (optional, level 2)
+### Recipes (optional, level 2)
 `recipes_enabled: true` (needs a token) lets an AI client prepare the machine through built-in recipes in two steps: `recipe_plan` shows the exact commands (nothing changes), and after the human approves, `recipe_apply(plan_id)` runs exactly that plan
 (10-minute plan, runs once, stops at the first failed step, no retry, every step in the audit log). Without root: `image_pull` (only images listed in `recipe_images`), `model_trash` (moves a model file no preset uses into a `_to_delete` folder; it never deletes), `model_copy_ssh` (copies a model from a machine listed in `ssh_sources` with rsync over ssh, as `.part`, checked, renamed last), `model_pull` (downloads a `.gguf` from a Hugging Face repo listed in `hf_repos`, the Hub's commit pinned, checked against the SHA-256 the Hub states, renamed last), `model_copy` (fetches a model from another node's own door, listed in `share_peers`; that node sets `model_share: true` and a share token of its own) and the detection part of `amd_gpu_access` (the ROCm host side; it installs no driver).
 With the **root helper** (`sudo ./install.sh --with-recipes`, opt-in): `docker_install` (Docker's official repository, Debian and Ubuntu only), `docker_group`, `nvidia_container_toolkit` (the runtime and the CDI file; never the driver),
@@ -148,7 +148,7 @@ To move an image from one machine to another, run a small registry on the privat
 
 **Shell access for an AI (level 3, off by default).** If you want an assistant to run commands on a node (check a log, install a package, copy a file), `ainode shell --enable` shows the risks and asks you to type `ACCETTO`; `--until 4h` makes it end by itself. It needs a token. The installer offers it on a first install. `ainode shell --disable` turns it off. Every command is audited in full. To let that assistant also update the node, `sudo ./install.sh --with-restart-rule` (or the question the installer asks after the shell question) adds `/etc/sudoers.d/ainode-restart`: one line that lets the node's user run exactly `systemctl restart ainode.service` without a password, and no other sudo. See [docs/architecture.md](docs/architecture.md).
 
-### 🎛️ GPU backends
+### GPU backends
 Each card in `gpus` has a backend: a plain list of device files means AMD (`rocm`, as always); `{backend: nvidia, index: 0}`, `{backend: vulkan, devices: [...]}` and `{backend: intel, devices: [...]}`
 select the others (`nvidia_mode: gpus | cdi` chooses how an NVIDIA card is handed over; no `/dev/dri` is passed for it). A preset has either one `image` or `images: {rocm, cuda, vulkan, intel}`,
 and optional `backends.<name>.args/env` extras. One model runs on one backend: `both` over cards of different backends is refused. See `config.example.yaml` and `examples/presets/example-multi-backend.yaml`.
@@ -156,7 +156,7 @@ and optional `backends.<name>.args/env` extras. One model runs on one backend: `
 those cards `available: false` with a reason. `ainode doctor` checks each backend (device files, the tool, the NVIDIA container toolkit or CDI file) and only ever warns about them. Sensor lines carry their chip name
 (`amdgpu-pci-4300: fan1: 0 RPM`; a `fan1 0 RPM` alarm from the motherboard chip `it8772` is an unused fan header, not a GPU). AMD cards report `temperature_c` (hottest sensor) and `temperatures_c` (edge / junction / memory). vulkan and intel containers get `--group-add video --group-add render`; rocm keeps its proven line (`rocm_render_group: true` adds `render` there too).
 
-### 🔐 Exposure and security modes
+### Exposure and security modes
 Three settings, each one a deliberate choice, edited by hand in `config.yaml`: `mode` (`read_only` | `operational`), `token_sha256` (optional, one token per node)
 and `network` (`private` | `any`). `private` is the default: one private IPv4 address, never IPv6, never `0.0.0.0`. `any` also allows a public or IPv6 address, or `0.0.0.0`,
 and **the node refuses to start with `network: any` and no token** (`ainode doctor` fails too). Optional `tls_cert` / `tls_key` make the node serve HTTPS (URLs start with `https://`);
@@ -169,7 +169,7 @@ only, where `ainode doctor` just **warns** about it (the node itself is bound to
 With `network: any`, `/health` answers only `{"status": "alive"}` (the node name is given on a private network).
 Details and the full table are in [docs/architecture.md](docs/architecture.md#exposure-rule-and-security-modes).
 
-### 🆔 Identity and Wake-on-LAN
+### Identity and Wake-on-LAN
 `node_identity` reports every network interface with its MAC, IPv4 address(es), the broadcast address of each network and a best-effort Wake-on-LAN state. `peers:` in `config.yaml` lists the
 neighbours this node may wake (`name`, `mac` **in quotes**, `broadcast` = the subnet broadcast of the peer's LAN, for example `172.16.1.255`); `node_peers` lists them and `node_wake(peer)` (level 1,
 refused in `read_only`) sends the magic packet from Python, to configured peers only. `ainode doctor` warns when the kernel's wake flag is off on the node's interface (and how to enable it)
@@ -180,7 +180,7 @@ and when a peer is on a network this node is not connected to.
 **A node cannot wake itself, and Wake-on-LAN does not cross networks**: to power on a PC on another network you need an always-on node or device on *its* LAN (another node, a Raspberry Pi),
 or a smart plug with the BIOS "power on after AC loss" option, or the board's remote management. See [docs/architecture.md](docs/architecture.md#identity-wake-on-lan-and-neighbours).
 
-#### 🔎 Quick checks from another machine on the LAN
+#### Quick checks from another machine on the LAN
 Replace the address and port:
 ```
 curl http://172.16.2.20:8700/health
