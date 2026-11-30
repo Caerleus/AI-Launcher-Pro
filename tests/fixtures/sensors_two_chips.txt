@@ -1,0 +1,13 @@
+k10temp-pci-00c3
+Adapter: PCI adapter
+Tctl:         +51.2°C
+
+amdgpu-pci-4300
+Adapter: PCI adapter
+fan1:           0 RPM  (min =    0 RPM, max = 3500 RPM)  ALARM
+edge:         +45.0°C  (crit = +100.0°C)
+
+nouveau-pci-0100
+Adapter: PCI adapter
+fan1:        1100 RPM
+GPU core:     +38.0°C

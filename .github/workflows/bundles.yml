@@ -1,0 +1,98 @@
+# Builds the offline install bundles and proves they install: the Windows zip (installed for real, as a Windows service, with install.bat)
+# and the Linux archives (one per Python version, installed with pip --no-index). On a tag v* the files are attached to the GitHub release.
+name: bundles
+
+on:
+  push:
+    branches: [main, windows-port]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the zip
+        run: python scripts/build_windows_zip.py
+      - name: Install from the zip with install.bat (Windows service)
+        shell: powershell
+        run: |
+          $zip = (Get-ChildItem dist\*.zip | Select-Object -First 1).FullName
+          $dir = Join-Path $env:RUNNER_TEMP "unzipped"
+          Expand-Archive -Path $zip -DestinationPath $dir
+          $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' } | Select-Object -First 1).IPAddress
+          if (-not $ip) { throw "the runner has no private IPv4 address" }
+          Write-Host "binding the node to $ip"
+          cmd /c "cd /d `"$dir`" && install.bat -Bind $ip < nul"
+          $up = $false
+          for ($i = 0; $i -lt 30 -and -not $up; $i++) {
+            try { $up = ((Invoke-WebRequest -UseBasicParsing -Uri "http://${ip}:8700/health" -TimeoutSec 2).StatusCode -eq 200) } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $up) { throw "the node does not answer on http://${ip}:8700/health" }
+          $svc = Get-Service -Name "AI-Launcher-Pro"
+          if ($svc.Status -ne "Running") { throw "the service is $($svc.Status), not Running" }
+          if (Get-ScheduledTask -TaskName "AI-Launcher-Pro node" -ErrorAction SilentlyContinue) { throw "the scheduled task is still there: the service should have replaced it" }
+          Write-Host "service running, /health answers"
+          & "$dir\scripts\install.ps1" -Uninstall
+          if (Get-Service -Name "AI-Launcher-Pro" -ErrorAction SilentlyContinue) { throw "the service is still installed after -Uninstall" }
+      - name: Service log (on failure)
+        if: failure()
+        shell: powershell
+        run: Get-Content "$env:LOCALAPPDATA\AI-Launcher-Pro\service.log" -Tail 60 -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: windows-zip
+          path: dist/*.zip
+          retention-days: 3
+
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build the archive
+        run: python scripts/build_linux_bundle.py --python ${{ matrix.python }}
+      - name: Install it with no index (as a machine without internet would)
+        run: |
+          mkdir "$RUNNER_TEMP/x" && tar xzf dist/*.tar.gz -C "$RUNNER_TEMP/x"
+          cd "$RUNNER_TEMP"/x/ai-launcher-pro-*
+          python -m venv v
+          ./v/bin/pip install --quiet --no-index --find-links wheels setuptools wheel
+          ./v/bin/pip install --quiet --no-index --find-links wheels --no-build-isolation -e .
+          ./v/bin/ainode --help > /dev/null
+          ./v/bin/python -c "import mcp, uvicorn, pydantic, yaml, starlette, ainode; print('offline install ok')"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: linux-py${{ matrix.python }}
+          path: dist/*.tar.gz
+          retention-days: 3
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Write SHA256SUMS.txt (from the files that will be attached)
+        run: cd files && sha256sum -- *.zip *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: files/*

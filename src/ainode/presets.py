@@ -1,0 +1,204 @@
+"""Model presets: one YAML file per model, validated when the node starts.
+
+Launch arguments come ONLY from the preset. A client may pick a preset, a GPU combination and a context
+size within the preset's limits, nothing else.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from .inventory import LEVELS
+
+_ID = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+_IMAGE = r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$"
+_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+IMAGE_KEY = {"rocm": "rocm", "nvidia": "cuda", "vulkan": "vulkan", "intel": "intel", "cpu": "cpu"}    # backend -> key in `images`
+
+
+class PresetError(Exception):
+    """One or more preset files are invalid. The message lists each problem."""
+
+
+class CacheTypes(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    k: str = Field("f16", pattern=r"^[a-z0-9_]{2,8}$")
+    v: str = Field("f16", pattern=r"^[a-z0-9_]{2,8}$")
+
+
+class GpuVariant(BaseModel):
+    """Overrides for one GPU combination (for example when using both cards)."""
+    model_config = ConfigDict(extra="forbid")
+    context: int | None = Field(None, ge=512, le=1_048_576)
+    cache: CacheTypes | None = None
+
+
+class BackendExtras(BaseModel):
+    """Extras for one backend, still only from the preset file: engine arguments and container environment."""
+    model_config = ConfigDict(extra="forbid")
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("args")
+    @classmethod
+    def _args_text(cls, v: list[str]) -> list[str]:
+        if any("\x00" in a for a in v):
+            raise ValueError("arguments cannot contain NUL characters")
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _env_names(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, value in v.items():
+            if not _ENV_NAME.fullmatch(name):
+                raise ValueError(f"environment name {name!r} must be capital letters, digits and '_' (at most 64 characters)")
+            if not isinstance(value, str) or len(value) > 512 or "\x00" in value or "\n" in value or "\r" in value:
+                raise ValueError(f"the value of {name} must be a single line of text (at most 512 characters)")
+        return v
+
+
+class Preset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=_ID)
+    description: str = ""
+    file: str                                    # model file name, no directories
+    folders: list[str] = Field(min_length=1)     # where to look for the file (absolute paths)
+    image: str | None = Field(None, pattern=_IMAGE)         # one image for every backend ... (exactly one of image / images)
+    images: dict[str, Any] = Field(default_factory=dict)    # ... or one per backend: rocm, cuda (nvidia), vulkan, intel, cpu
+    #                                                       (cpu may itself be a map CPU level -> image: baseline, avx, avx2, avx512, amx)
+    requires_cpu: str | None = None                         # the lowest CPU instruction-set level the image(s) need (checked for every backend)
+    cpu_exclusive: bool = True                              # on the cpu, load this preset only when no other cpu container runs (it frees them)
+    port: int = Field(ge=1024, le=65535)
+    context: int = Field(ge=512, le=1_048_576)
+    context_max: int | None = Field(None, ge=512, le=1_048_576)   # largest context a client may ask for (default: the largest listed here)
+    cache: CacheTypes = CacheTypes()
+    gpus: dict[str, GpuVariant] = Field(default_factory=dict)   # keys: "0", "1", ..., "both"
+    args: list[str] = Field(default_factory=list)               # engine arguments, from the preset only
+    backends: dict[str, BackendExtras] = Field(default_factory=dict)   # per-backend extras: backends.nvidia.args / env
+
+    @property
+    def allows_cpu(self) -> bool:
+        """It can run on the cpu: it lists "cpu" under gpus, or lists nothing (any card) and has an image for the cpu."""
+        return "cpu" in self.gpus or (not self.gpus and "cpu" in self.images)
+
+    def image_for(self, backend: str, cpu_level: str | None = None) -> str:
+        """The image to run on a backend; raises KeyError(message) when the preset has none for it.
+        For the cpu with an image per CPU level, the best image NOT ABOVE `cpu_level` is chosen; without a level any image proves there is one."""
+        if self.image:
+            return self.image
+        key = IMAGE_KEY[backend]
+        if key not in self.images:
+            raise KeyError(f"preset '{self.id}' has no image for backend {backend} (images: {', '.join(sorted(self.images))})")
+        value = self.images[key]
+        if isinstance(value, str):
+            return value
+        if cpu_level is None:
+            return next(iter(value.values()))
+        for level in reversed(LEVELS[:LEVELS.index(cpu_level) + 1]):
+            if level in value:
+                return value[level]
+        lowest = next(lv for lv in LEVELS if lv in value)
+        raise KeyError(f"this CPU is {cpu_level}; preset '{self.id}' needs {lowest} or an image for the {cpu_level} level")
+
+    def extras_for(self, backend: str) -> "BackendExtras":
+        return self.backends.get(backend) or BackendExtras()
+
+    @property
+    def context_limit(self) -> int:
+        return self.context_max or max([self.context] + [v.context for v in self.gpus.values() if v.context])
+
+    @model_validator(mode="after")
+    def _cpu_rules(self) -> "Preset":
+        if self.requires_cpu is not None and self.requires_cpu not in LEVELS:
+            raise ValueError(f"requires_cpu must be one of: {', '.join(LEVELS)}")
+        if "cpu" in self.gpus and not self.image and "cpu" not in self.images:
+            raise ValueError("it lists the gpu 'cpu' but has no image for the cpu (images: {cpu: ...})")
+        return self
+
+    @model_validator(mode="after")
+    def _one_image_form(self) -> "Preset":
+        if self.image and self.images:
+            raise ValueError("use either 'image' (one image for every backend) or 'images' (one per backend), not both")
+        if not self.image and not self.images:
+            raise ValueError("an 'image' or an 'images' mapping is required")
+        return self
+
+    @field_validator("images")
+    @classmethod
+    def _images_keys(cls, v: dict[str, str]) -> dict[str, str]:
+        for key, image in v.items():
+            if key not in IMAGE_KEY.values():
+                raise ValueError(f"images key {key!r} must be one of: {', '.join(IMAGE_KEY.values())}")
+            if isinstance(image, dict) and key == "cpu":
+                if not image or any(level not in LEVELS or not isinstance(img, str) or not re.fullmatch(_IMAGE, img) for level, img in image.items()):
+                    raise ValueError(f"images.cpu as a map needs CPU levels ({', '.join(LEVELS)}) as keys and image names as values")
+            elif not isinstance(image, str) or not re.fullmatch(_IMAGE, image):
+                raise ValueError(f"images.{key}: {image!r} is not a valid image name")
+        return v
+
+    @field_validator("backends")
+    @classmethod
+    def _backend_names(cls, v: dict[str, "BackendExtras"]) -> dict[str, "BackendExtras"]:
+        for k in v:
+            if k not in IMAGE_KEY:
+                raise ValueError(f"backends key {k!r} must be one of: {', '.join(IMAGE_KEY)}")
+        return v
+
+    @field_validator("file")
+    @classmethod
+    def _file_is_a_name(cls, v: str) -> str:
+        if not v or "/" in v or "\\" in v or v in (".", "..") or "\x00" in v:
+            raise ValueError("must be a plain file name (no directories)")
+        return v
+
+    @field_validator("folders")
+    @classmethod
+    def _folders_absolute(cls, v: list[str]) -> list[str]:
+        for f in v:
+            if not f.startswith("/") or ".." in Path(f).parts or "\x00" in f:
+                raise ValueError(f"{f!r} must be an absolute path without '..'")
+        return v
+
+    @field_validator("gpus")
+    @classmethod
+    def _gpu_keys(cls, v: dict[str, GpuVariant]) -> dict[str, GpuVariant]:
+        for k in v:
+            if not re.fullmatch(r"\d+|both|cpu", k):
+                raise ValueError(f"GPU key {k!r} must be a card number, 'both' or 'cpu'")
+        return v
+
+    @field_validator("args")
+    @classmethod
+    def _args_text(cls, v: list[str]) -> list[str]:
+        if any("\x00" in a for a in v):
+            raise ValueError("arguments cannot contain NUL characters")
+        return v
+
+
+def load_presets(directory: Path) -> dict[str, Preset]:
+    presets: dict[str, Preset] = {}
+    problems: list[str] = []
+    for path in sorted(Path(directory).glob("*.yaml")):
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            preset = Preset.model_validate(raw)
+        except (OSError, yaml.YAMLError) as e:
+            problems.append(f"{path.name}: cannot be read ({e})")
+            continue
+        except ValidationError as e:
+            for err in e.errors():
+                problems.append(f"{path.name}: {'.'.join(str(p) for p in err['loc']) or 'file'}: {err['msg']}")
+            continue
+        if preset.id != path.stem:
+            problems.append(f"{path.name}: id '{preset.id}' must match the file name")
+        elif preset.id in presets:
+            problems.append(f"{path.name}: duplicate id '{preset.id}'")
+        else:
+            presets[preset.id] = preset
+    if problems:
+        raise PresetError("invalid preset(s):\n - " + "\n - ".join(problems))
+    return presets

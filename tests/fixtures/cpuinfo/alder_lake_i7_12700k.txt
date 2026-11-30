@@ -1,0 +1,192 @@
+# HAND-WRITTEN from documented flag names, not captured from this CPU (core and thread counts simplified: 12 cores with 2 threads each).
+processor	: 0
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 0
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 1
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 0
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 2
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 1
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 3
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 1
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 4
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 2
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 5
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 2
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 6
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 3
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 7
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 3
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 8
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 4
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 9
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 4
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 10
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 5
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 11
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 5
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 12
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 6
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 13
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 6
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 14
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 7
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 15
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 7
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 16
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 8
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 17
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 8
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 18
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 9
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 19
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 9
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 20
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 10
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 21
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 10
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 22
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 11
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni
+
+processor	: 23
+model name	: 12th Gen Intel(R) Core(TM) i7-12700K
+physical id	: 0
+siblings	: 24
+core id		: 11
+cpu cores	: 12
+flags		: sse4_2 avx avx2 fma f16c bmi2 avx_vnni

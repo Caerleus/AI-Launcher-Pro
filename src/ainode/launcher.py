@@ -1,0 +1,378 @@
+"""Starting and stopping model containers from presets.
+
+Behaviour mirrors the existing NODE_B scripts (flux_ctl.sh + flux_model.sh):
+- loading a model first removes the containers that occupy the requested GPUs, then starts the new one;
+- the container is published on the model's port and the node waits for /health = 200 (3 minutes by default);
+- one container per preset, named <prefix><preset id>.
+Difference by design: when the model does not become ready, the new container is removed instead of being left half-started.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+import threading
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from . import inventory
+from .config import ConfigError, NodeConfig, url_host
+from .inventory import LEVELS
+from .engines import EngineStore
+from .executor import Executor
+from .gpubackends import GPU_LABEL, backend_for
+from .presets import Preset
+
+
+class LaunchError(Exception):
+    """The request cannot be carried out; the message says why."""
+
+
+class BadRequest(LaunchError):
+    """Wrong preset, GPU or context: refused before anything runs."""
+
+
+class Busy(LaunchError):
+    pass
+
+
+class ImageUnavailable(LaunchError):
+    """The Docker image is not on this machine (or cannot be checked). Raised before anything is changed."""
+
+
+ENGINE_BINARY = "/workspace/llama.cpp/build/bin/llama-server"
+ENGINE_WORKDIR = "/workspace/llama.cpp"
+
+
+@dataclass(frozen=True)
+class LoadPlan:
+    preset_id: str
+    gpu: str
+    cards: tuple[str, ...]
+    context: int
+    container: str
+    host_port: int
+    model_dir: str
+    argv: tuple[str, ...]
+    image: str = ""
+    cpu_exclusive: bool = True
+    node_args: tuple[str, ...] = ()                # llama-server arguments written by the node, then the preset's, then the backend's: the last one wins
+    preset_args: tuple[str, ...] = ()
+    backend_args: tuple[str, ...] = ()
+    backend: str = ""
+
+
+@dataclass(frozen=True)
+class ContainerInfo:
+    name: str
+    preset: str
+    state: str
+    gpus: tuple[str, ...]
+    port: int | None
+
+
+def cards_for(gpu: str, known: list[str]) -> tuple[str, ...]:
+    """The concrete cards behind a GPU choice: one card, every configured card for 'both', or the cpu (not a card: it takes no GPU slot)."""
+    if gpu == "cpu":
+        return ("cpu",)
+    known = sorted(known, key=int)
+    if gpu == "both":
+        if len(known) < 2:
+            raise BadRequest("'both' needs at least two GPUs in the node configuration (gpus)")
+        return tuple(known)
+    if gpu not in known:
+        raise BadRequest(f"gpu must be one of: {', '.join(known + ['both'] if len(known) > 1 else known) or 'none configured'} (or cpu, for a preset that lists it)")
+    return (gpu,)
+
+
+class ProfileLoadFailed(LaunchError):
+    """A profile load stopped at one step; `steps` says what happened to each (ok, failed, rolled_back, not_run)."""
+
+    def __init__(self, message: str, steps: list[dict]):
+        super().__init__(message)
+        self.steps = steps
+
+
+def http_health(host: str, port: int, timeout: float = 3.0) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{url_host(host)}:{port}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def http_get(host: str, port: int, path: str, timeout: float = 3.0) -> tuple[int, str] | None:
+    """(status, body) of a GET on a model server, or None when it cannot be reached. Only the status of an HTTP error is kept (a body of up to 1 MB is read)."""
+    import urllib.error
+    try:
+        with urllib.request.urlopen(f"http://{url_host(host)}:{port}{path}", timeout=timeout) as r:
+            return r.status, r.read(1_000_000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception:
+        return None
+
+
+def http_post_json(host: str, port: int, path: str, payload: dict, timeout: float = 30.0) -> tuple[int, str] | None:
+    """(status, body) of a POST with a JSON body on a model server, or None when it cannot be reached (a long answer may take up to `timeout` seconds)."""
+    import urllib.error
+    req = urllib.request.Request(f"http://{url_host(host)}:{port}{path}", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(5_000_000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception:
+        return None
+
+
+class Launcher:
+    def __init__(self, config: NodeConfig, presets: dict[str, Preset], executor: Executor,
+                 health: Callable[[str, int], bool] = http_health, sleep: Callable[[float], None] | None = None, proc_root: Path | str = "/proc"):
+        import time
+        self.config, self.presets, self.executor = config, presets, executor
+        self.proc_root = Path(proc_root)
+        self._health = health
+        self._sleep = sleep or time.sleep
+        self._lock = threading.Lock()          # one load/stop at a time
+        self.engines = EngineStore(config.engines_file)      # where each image keeps llama-server, as the node registered it
+
+    # ── planning (pure: nothing runs) ───────────────────────────────────────────────────────────
+    def name_of(self, preset_id: str) -> str:
+        return f"{self.config.container_prefix}{preset_id}"
+
+    def _cards(self, gpu: str) -> tuple[str, ...]:
+        return cards_for(gpu, sorted(self.config.gpus, key=int))
+
+    def plan(self, preset_id: str, gpu: str, context: int | None = None) -> LoadPlan:
+        preset = self.presets.get(preset_id)
+        if preset is None:
+            raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+        cards = self._cards(gpu)
+        if gpu == "cpu" and not preset.allows_cpu:
+            raise BadRequest(f"preset '{preset_id}' cannot run on the cpu (it needs \"cpu\" under gpus and an image for the cpu)")
+        variant = preset.gpus.get(gpu)
+        if preset.gpus and variant is None:
+            raise BadRequest(f"preset '{preset_id}' does not allow gpu '{gpu}' (allowed: {', '.join(sorted(preset.gpus))})")
+        chosen = context if context is not None else (variant.context if variant and variant.context else preset.context)
+        if not 512 <= chosen <= preset.context_limit:
+            raise BadRequest(f"context {chosen} is outside the allowed range 512..{preset.context_limit} for '{preset_id}'")
+        cache = variant.cache if variant and variant.cache else preset.cache
+        model_dir = next((f for f in preset.folders if (Path(f) / preset.file).is_file()), None)
+        if model_dir is None:
+            raise LaunchError(f"model file {preset.file} not found in: {', '.join(preset.folders)}")
+        cpu = inventory.cpu_info(self.proc_root)
+        try:
+            backend = self.config.backend_of(cards)
+            if preset.requires_cpu and LEVELS.index(cpu["level"]) < LEVELS.index(preset.requires_cpu):
+                raise KeyError(f"this CPU is {cpu['level']}; preset '{preset_id}' needs {preset.requires_cpu} or an image for the {cpu['level']} level")
+            image = preset.image_for(backend, cpu["level"])
+        except (ConfigError, KeyError) as e:
+            raise BadRequest(e.args[0] if isinstance(e, KeyError) else str(e)) from None
+        extras = preset.extras_for(backend)
+        address = self.config.model_address                    # where the model's own port (no authentication) is reachable
+        publish = f"{url_host(address)}:{preset.port}:8080" if address is not None else f"{preset.port}:8080"
+        container = self.name_of(preset_id)
+        engine, _ = self.engine_of(image)                      # where THIS image keeps llama-server (the public images use /app/llama-server)
+        argv = ["docker", "run", f"--name={container}", "--volume", f"{model_dir}:/models:ro", "--network=bridge",
+                f"--workdir={posixpath.dirname(engine) if engine else ENGINE_WORKDIR}", "-p", publish]
+        argv += self.gpu_args(backend, cards)
+        for name, value in extras.env.items():
+            argv += ["--env", f"{name}={value}"]
+        node_args = ["-m", f"/models/{preset.file}", "--host", "0.0.0.0", "--port", "8080", "--ctx-size", str(chosen),
+                     "--cache-type-k", cache.k, "--cache-type-v", cache.v, "--flash-attn", "on", "-ngl", "0" if backend == "cpu" else "99", "--jinja",
+                     *(["--threads", str(self.cpu_threads(cpu))] if backend == "cpu" else []), "--parallel", "1", *(["--metrics"] if self.config.model_metrics else [])]
+        argv += ["--detach=true", image, engine or ENGINE_BINARY, *node_args, *preset.args, *extras.args]
+        return LoadPlan(preset_id, gpu, cards, chosen, container, preset.port, model_dir, tuple(argv), image, preset.cpu_exclusive,
+                        tuple(node_args), tuple(preset.args), tuple(extras.args), backend)
+
+    def engine_of(self, image: str) -> tuple[str | None, str]:
+        """Where `image` keeps the engine and who said so: (path, "config") from engine_paths in config.yaml, (path, "registered") from the node's own
+        engines.json, or (None, "default") for the node's own images (ENGINE_BINARY). config.yaml wins."""
+        if image in self.config.engine_paths:
+            return self.config.engine_paths[image], "config"
+        registered = self.engines.get(image)
+        return (registered, "registered") if registered else (None, "default")
+
+    def cpu_threads(self, cpu: dict | None = None) -> int:
+        """--threads for a model on the cpu: the configured number, else physical cores - 1; at least 1 and never more than the logical cores."""
+        cpu = cpu or inventory.cpu_info(self.proc_root)
+        logical = cpu["logical_cores"] or 1
+        wanted = self.config.cpu_threads or max(1, (cpu["physical_cores"] or logical) - 1)
+        return max(1, min(wanted, logical))
+
+    def gpu_args(self, backend: str, cards: tuple[str, ...]) -> list[str]:
+        """The part of `docker run` that hands the cards over (see gpubackends.py); nothing from /dev/dri is passed for nvidia."""
+        return backend_for(backend, self.config, self.executor).docker_args(cards)
+
+    def _probe_host(self) -> str:
+        """Where this node can reach a model it just published: the published address, or loopback when that is every interface."""
+        address = self.config.model_address
+        if address is None:
+            return "127.0.0.1"
+        if address.is_unspecified:
+            return "::1" if address.version == 6 else "127.0.0.1"
+        return str(address)
+
+    def image_problem(self, image: str) -> str | None:
+        """Why `image` cannot be used on this machine (one `docker image inspect`), or None when it is here."""
+        r = self.executor.run(["docker", "image", "inspect", "--format", "{{.Id}}", image])         # the id only, not the full JSON
+        if r.ok:
+            return None
+        why = r.stderr.strip() or f"exit code {r.returncode}"
+        if "no such image" in why.lower():
+            return f"image '{image}' is not available on this machine (docker pull or build it first)"
+        return f"could not check image '{image}': {why}"
+
+    def check_images(self, plans: list[LoadPlan]) -> None:
+        """Refuse, before anything is freed or started, a plan whose Docker image is not on this machine.
+        One `docker image inspect` per distinct image; nothing is changed when this raises."""
+        problems = [p for p in (self.image_problem(image) for image in dict.fromkeys(p.image for p in plans if p.image)) if p]
+        if problems:
+            raise ImageUnavailable("; ".join(problems) + ". Nothing was changed.")
+
+    # ── what is running ─────────────────────────────────────────────────────────────────────────
+    def containers(self, running_only: bool = False) -> list[ContainerInfo]:
+        flags = [] if running_only else ["-a"]
+        r = self.executor.run(["docker", "ps", *flags, "--filter", f"name=^{self.config.container_prefix}", "--format", "{{.Names}}"])
+        names = [n for n in r.stdout.split() if n.startswith(self.config.container_prefix)] if r.ok else []
+        if not names:
+            return []
+        r = self.executor.run(["docker", "inspect", "--format",
+                               "{{.Name}}|{{.State.Status}}|{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}", *names])
+        labels = self._gpu_labels(names)
+        out = []
+        for line in r.stdout.splitlines() if r.ok else []:
+            name, _, rest = line.partition("|")
+            state, _, devices = rest.partition("|")
+            name = name.lstrip("/")
+            label = labels.get(name, "")
+            pid = name.removeprefix(self.config.container_prefix)
+            preset = self.presets.get(pid)
+            labelled = set(label.strip().split(","))
+            used = tuple(k for k in sorted(self.config.gpus, key=int)
+                         if (self.config.spec_for(k).backend == "nvidia" and k in labelled)
+                         or (self.config.spec_for(k).backend != "nvidia" and any(d in devices.split() for d in self.config.gpus[k])))
+            used += ("cpu",) if "cpu" in labelled else ()
+            out.append(ContainerInfo(name, pid, state, used, preset.port if preset else None))
+        return out
+
+    def _gpu_labels(self, names: list[str]) -> dict[str, str]:
+        """Which cards each nvidia container holds (its label); asked only when the node has an nvidia card."""
+        if not (any(self.config.spec_for(k).backend == "nvidia" for k in self.config.gpus) or any(p.allows_cpu for p in self.presets.values())):
+            return {}
+        r = self.executor.run(["docker", "inspect", "--format", '{{.Name}}|{{index .Config.Labels "' + GPU_LABEL + '"}}', *names])
+        out = {}
+        for line in r.stdout.splitlines() if r.ok else []:
+            name, _, label = line.partition("|")
+            out[name.lstrip("/")] = label
+        return out
+
+    # ── actions ─────────────────────────────────────────────────────────────────────────────────
+    def load(self, plan: LoadPlan, progress: Callable[[str], None] = lambda phase: None) -> dict:
+        if not self._lock.acquire(blocking=False):
+            raise Busy("another load or stop is in progress")
+        try:
+            return self._load_locked(plan, progress)
+        finally:
+            self._lock.release()
+
+    def load_many(self, plans: list[LoadPlan], progress: Callable[[str], None] = lambda phase: None,
+                  on_step: Callable[[int, LoadPlan, str, str | None], None] = lambda *a: None) -> list[dict]:
+        """Load several plans one after the other under a single lock (nothing can slip in between).
+        If a step fails, the containers started by THIS call are removed again; other GPUs are never touched."""
+        if not self._lock.acquire(blocking=False):
+            raise Busy("another load or stop is in progress")
+        try:
+            self.check_images(plans)                               # every step's image, before the first step starts
+            steps = [{"step": i, "preset": p.preset_id, "gpu": p.gpu, "status": "not_run"} for i, p in enumerate(plans, 1)]
+            for i, plan in enumerate(plans, 1):
+                progress(f"step {i}/{len(plans)}: {plan.preset_id} on gpu {plan.gpu}")
+                try:
+                    steps[i - 1].update(status="ok", **self._load_locked(plan, check_image=False))
+                    on_step(i, plan, "ok", None)
+                except LaunchError as e:
+                    steps[i - 1].update(status="failed", error=str(e))
+                    on_step(i, plan, "failed", str(e))
+                    for done in reversed([s for s in steps[:i - 1] if s["status"] == "ok"]):
+                        self.executor.run(["docker", "rm", "-f", done["container"]])
+                        done["status"] = "rolled_back"
+                        on_step(done["step"], plans[done["step"] - 1], "rolled_back", None)
+                    raise ProfileLoadFailed(f"step {i}/{len(plans)} ({plan.preset_id} on gpu {plan.gpu}) failed: {e}", steps) from None
+            return steps
+        finally:
+            self._lock.release()
+
+    def _load_locked(self, plan: LoadPlan, progress: Callable[[str], None] = lambda phase: None, check_image: bool = True) -> dict:
+        if check_image:
+            self.check_images([plan])                              # before freeing anything: a missing image must not cost a running model
+        progress("freeing the requested GPUs")
+        freed = []
+        for c in self.containers(running_only=True):
+            if c.name == plan.container or not set(c.gpus) & set(plan.cards):
+                continue
+            if plan.cards == ("cpu",) and not plan.cpu_exclusive:
+                continue                                          # this preset shares the cpu with the others
+            self.executor.run(["docker", "rm", "-f", c.name])
+            freed.append(c.name)
+        progress("starting the container")
+        self.executor.run(["docker", "rm", "-f", plan.container])          # replace our own previous one, if any
+        r = self.executor.run(plan.argv, timeout=120)
+        if not r.ok:
+            raise LaunchError(f"could not start {plan.container}: {r.stderr.strip() or 'exit code ' + str(r.returncode)}")
+        progress("waiting for the model to answer /health")
+        host = self._probe_host()
+        interval = self.config.health_interval_seconds
+        steps = max(1, round(self.config.load_timeout_seconds / interval)) if interval else 1
+        for n in range(1, steps + 1):
+            self._sleep(interval)
+            if self._health(host, plan.host_port):
+                return {"ready": True, "preset": plan.preset_id, "gpu": plan.gpu, "port": plan.host_port,
+                        "context": plan.context, "container": plan.container, "stopped": freed,
+                        "address": str(self.config.model_address) if self.config.model_address is not None else "all interfaces",
+                        "seconds": round(n * interval, 1)}
+        logs = self.executor.run(["docker", "logs", "--tail", "15", plan.container])
+        self.executor.run(["docker", "rm", "-f", plan.container])          # never leave a half-started container behind
+        raise LaunchError(f"{plan.preset_id} was not ready after {self.config.load_timeout_seconds}s and was removed. "
+                          f"Last log lines:\n{(logs.stdout + logs.stderr).strip()}")
+
+    def stop(self, preset_id: str) -> dict:
+        if preset_id not in self.presets:
+            raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+        if not self._lock.acquire(blocking=False):
+            raise Busy("another load or stop is in progress")
+        try:
+            name = self.name_of(preset_id)
+            r = self.executor.run(["docker", "rm", "-f", name])
+            if not r.ok:
+                raise LaunchError(r.stderr.strip() or f"could not stop {name}")
+            return {"stopped": name}
+        finally:
+            self._lock.release()
+
+    def stop_names(self, names: list[str]) -> dict:
+        """Remove the named containers that exist (a profile stop). Under the same lock as a load."""
+        if not self._lock.acquire(blocking=False):
+            raise Busy("another load or stop is in progress")
+        try:
+            existing = {c.name for c in self.containers()}
+            stopped = [n for n in names if n in existing]
+            for n in stopped:
+                self.executor.run(["docker", "rm", "-f", n])
+            return {"stopped": stopped, "not_found": [n for n in names if n not in existing]}
+        finally:
+            self._lock.release()
+
+    def stop_all(self) -> list[str]:
+        names = []
+        for c in self.containers(running_only=True):
+            self.executor.run(["docker", "rm", "-f", c.name])
+            names.append(c.name)
+        return names
+
+    def logs(self, preset_id: str, lines: int = 40) -> dict:
+        if preset_id not in self.presets:
+            raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+        r = self.executor.run(["docker", "logs", "--tail", str(max(1, min(lines, 500))), self.name_of(preset_id)])
+        return {"preset": preset_id, "log": (r.stdout + r.stderr).strip()}

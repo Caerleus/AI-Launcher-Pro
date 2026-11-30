@@ -1,0 +1,19 @@
+# A model on the CPU (no GPU needed): copy to presets/ and edit paths, images and port.
+# llama.cpp built for a newer instruction set crashes on an older CPU without saying why, so give one image per CPU level:
+# the node reads the CPU's level (baseline < avx < avx2 < avx512 < amx) from /proc/cpuinfo and picks the best image NOT ABOVE it.
+id: example-cpu
+description: Small quantized model on the CPU (an image for each instruction-set level)
+file: example-small-Q4_K_M.gguf
+folders: [/srv/models]
+images:
+  cpu:
+    baseline: llama-cpp-cpu-generic:v1     # any x86-64 CPU
+    avx2: llama-cpp-cpu-avx2:v1            # needs avx2 + fma + f16c + bmi2 (Haswell / Zen 1 and later); docker/llama-cpu-vulkan/ builds one (tag llama-cpu-vulkan:avx2)
+    avx512: llama-cpp-cpu-avx512:v1        # needs avx512 f + bw + dq + vl
+port: 8086
+context: 8192
+gpus:
+  cpu: {}                                  # this preset runs on the cpu; it takes no GPU slot and coexists with models on GPUs
+# requires_cpu: avx2                       # optional: refuse (before anything is stopped) on a CPU below this level, for any backend
+# cpu_exclusive: false                     # optional: share the cpu with other cpu models (default: only one cpu model at a time)
+args: ["--temp", "0.7"]

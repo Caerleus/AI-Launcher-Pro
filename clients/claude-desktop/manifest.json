@@ -1,0 +1,48 @@
+{
+  "manifest_version": "0.3",
+  "name": "ai-win-node",
+  "version": "1.1.0",
+  "description": "AI node (AI-Launcher-Pro): load and stop models, status, hardware, profiles, over MCP on HTTP",
+  "author": {
+    "name": "AI-Launcher-Pro"
+  },
+  "server": {
+    "type": "node",
+    "entry_point": "bridge.js",
+    "mcp_config": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "${user_config.node_url}",
+        "--allow-http",
+        "--header",
+        "Authorization: Bearer ${user_config.node_token}"
+      ]
+    }
+  },
+  "user_config": {
+    "node_url": {
+      "type": "string",
+      "title": "Node MCP address",
+      "description": "MCP URL of the node (private IPv4 only), for example http://172.16.2.20:8700/mcp",
+      "default": "http://172.16.2.20:8700/mcp",
+      "required": true
+    },
+    "node_token": {
+      "type": "string",
+      "title": "Node token (optional)",
+      "description": "Only if the node has a token (ainode token --write). Leave empty for a node without one. It is sent as an Authorization header argument to mcp-remote, so it is visible in the process list of this computer.",
+      "sensitive": true,
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=20.0.0"
+    }
+  }
+}

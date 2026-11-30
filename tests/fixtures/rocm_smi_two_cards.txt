@@ -1,0 +1,30 @@
+Expected integer value from monitor, but got ""
+Expected integer value from monitor, but got ""
+Expected integer value from monitor, but got ""
+========================= ROCm System Management Interface =========================
+=================================== Temperature ====================================
+GPU[1]		: Temperature (Sensor edge) (C): 33.0
+GPU[1]		: Temperature (Sensor junction) (C): 36.0
+GPU[1]		: Temperature (Sensor memory) (C): 32.0
+Expected integer value from monitor, but got ""
+====================================================================================
+================================ Power Consumption =================================
+, Unexpected data received
+Expected integer value from monitor, but got ""
+GPU[0]		: get_power_avg, Unexpected data received
+Expected integer value from monitor, but got ""
+GPU[0]		: get_power_avg, Unexpected data received
+GPU[0]		: Average Graphics Package Power (W): N/A
+GPU[1]		: Average Graphics Package Power (W): 6.0
+====================================================================================
+================================ % time GPU is busy ================================
+GPU[0]		: GPU use (%): 0
+GPU[1]		: GPU use (%): 0
+====================================================================================
+=============================== Memory Usage (Bytes) ===============================
+GPU[0]		: VRAM Total Memory (B): 17163091968
+GPU[0]		: VRAM Total Used Memory (B): 17178624
+GPU[1]		: VRAM Total Memory (B): 17163091968
+GPU[1]		: VRAM Total Used Memory (B): 22503424
+====================================================================================
+=============================== End of ROCm SMI Log ================================

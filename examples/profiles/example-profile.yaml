@@ -1,0 +1,9 @@
+# A profile is a named set of (preset, GPU) steps loaded together, one after the other.
+# Real example: a main model on card 0 and a small helper on card 1.
+id: example-profile
+description: The example model on card 0 (add more steps to load several models together)
+steps:
+  - {preset: example-model, gpu: "0"}
+  # - {preset: another-model, gpu: "1", context: 16384}   # context is optional, within the preset's limit
+# Rules checked when the node starts: presets exist, GPUs exist and are allowed by the preset, no GPU shared between steps
+# ("both" uses every GPU), no repeated preset, no two steps on the same port.

@@ -1,0 +1,109 @@
+# Copy to config.yaml (ignored by git) and edit. Check the port is free on your machine first (ainode doctor does).
+name: node-1
+bind: 172.16.2.20        # ONE private IPv4 address of this machine, or the NAME of a network interface (for example `eno1`: the node takes that
+                          # interface's IPv4 address when it starts, so a DHCP change does not leave the service stuck). Never 0.0.0.0, never IPv6 (unless you set `network: any`, below).
+port: 8700
+mode: operational          # read_only | operational (change it by hand on the machine, never remotely)
+presets_dir: presets          # the node's live preset files (ignored by git); copy examples/presets/example-model.yaml to start
+audit_log: audit.jsonl
+# network: private          # private (default) = the one private IPv4 address above.
+#                            any = a public or IPv6 address, or 0.0.0.0; the node REFUSES to start with `any` and no token.
+# trusted_networks: [100.64.0.0/10]   # networks YOU declare private, for example Tailscale. Addresses inside them are accepted as `bind`
+# lan_trust: [10.0.3.0/24, 10.0.4.0/24]   # LOW PROTECTION, for a LAN you control: callers from these private networks need no token, and recipes_enabled / ui_control / shell_access may be on WITHOUT a token_sha256. Then the node answers ONLY these networks (403 to anyone else). Refused with `network: any`. `ainode doctor` shows a warning while it is on. Off (empty) by default.
+#                            with network: private and count as private for model_bind and doctor. Empty (default) = nothing extra.
+#                            Each entry is a CIDR (/32 and /128 = one address); anything wider than /8 (IPv4) or /16 (IPv6) is refused.
+# peers:                    # neighbours this node may wake with Wake-on-LAN (node_wake); empty = none. MAC IN QUOTES (YAML reads some unquoted ones as numbers).
+#   - {name: node_b, mac: "00:e0:4c:1b:c3:f2", broadcast: 172.16.1.255}   # broadcast = the subnet broadcast of THAT machine's LAN (private only)
+# tls_cert: cert.pem        # optional, both or neither: serve HTTPS (URLs then start with https://)
+# tls_key: key.pem          #   with `network: any` and no TLS, doctor warns that the token travels in clear text
+# allowed_hosts: [node.example.com]   # extra names a client may put in the Host header (names only, no scheme or port)
+# token_sha256: ...        # do not paste by hand: run `ainode token --write config.yaml` (token goes to a 0600 file, the hash here)
+#                            leave it out for early tests
+
+# Containers are named <container_prefix><preset id>. To live next to the old flux_ctl.sh scripts use "flux-"
+# so that each side sees (and can free) the other's containers.
+container_prefix: ainode-
+
+# Device files handed to a container for each GPU card ("both" = every card listed here).
+# `ainode import-presets /path/to/flux_model.sh` prints this block for you.
+# A plain list of device files means an AMD card (backend rocm). Other backends use the mapping form:
+#   "2": {backend: nvidia, index: 0}                          # index as shown by nvidia-smi; no /dev/dri is handed over
+#   "3": {backend: vulkan, devices: [/dev/dri/renderD130]}    # vulkan and intel: render nodes under /dev/dri
+#   "4": {backend: intel,  devices: [/dev/dri/renderD131]}
+# A model runs on one backend: "both" (or a profile step) over cards of different backends is refused.
+gpus:
+  "0": [/dev/dri/card1, /dev/dri/renderD128]
+  "1": [/dev/dri/card2, /dev/dri/renderD129]
+# engine_paths:              # where llama-server is INSIDE an image, when it is not at the node's own default (/workspace/llama.cpp/build/bin/llama-server)
+#   ghcr.io/ggml-org/llama.cpp:server: /app/llama-server       # the public images keep it in /app (the workdir becomes /app)
+# engines.json is written by the node itself (image_engine_register) next to this file; engine_paths above wins over it. Change the name with: engines_file: engines.json
+# cpu_threads: 4             # --threads for models on the cpu (preset gpu: "cpu"); default: physical cores - 1, never more than the cores
+# fan_stop_ok_below_c: 60   # a fan at 0 RPM is normal while its card is cooler than this many degrees (edge temperature); at or above it, or with no temperature to judge by, it is an alarm. 0 = always an alarm.
+# sensors_ignore: [nct6779-isa-0290:fan4, nct6779-isa-0290:fan5]   # fans that raise no alarm (a header with nothing on it reads 0 RPM). `sensors` shows the chip names; fan4 alone matches every chip, `chip:fan4` one.
+# shell_access: false        # level 3: shell_run lets whoever holds the token run ANY command as this node's user. Never write it by hand: run `ainode shell --enable` (it shows the risks and asks you to type ACCETTO; --until 4h ends it by itself). It needs a token and mode: operational. Turn it off: `ainode shell --disable`, or the page's button. With ui_control on, the page can also turn it on, after the risks are shown and ACCETTO is typed there.
+# ui_control: false          # true lets a trusted browser (one registered with `ainode devices`) use the page's buttons: models, profiles, speed test, power, image engines, hardware, checksums, the shell switch and recipes (plan, then approve). Needs a token and mode: operational. Off: the page only shows what runs where.
+# recipes_enabled: false     # true lets an AI client run built-in set-up recipes (two steps: plan, then apply). REFUSED without a token_sha256.
+# power: sudo               # sudo (default): node_shutdown and node_suspend run through the sudoers rule install.sh writes.
+#                            # systemd: they run `systemctl` as this user with NO sudo, so a polkit rule must allow it. Use it on a relay whose user must not have sudo.
+# suspend_enabled: false     # true lets node_suspend put the machine to sleep. WARNING: some boards (old X79/X99 with a modified BIOS, for one) never resume from sleep
+#                            # and need a power cut. Test sleep and wake-on-LAN by hand at the machine first. node_shutdown + node_wake always work instead.
+# recipe_images: [llama-cpp-rocm63:v2]   # the only images the image_pull recipe may download (exact names)
+# rocm_render_group: false   # true adds `--group-add render` for AMD cards too (vulkan and intel cards always get it); leave off unless the host needs it
+# nvidia_mode: gpus          # how an nvidia card is handed to a container: gpus (--gpus device=N, needs nvidia-container-toolkit) or cdi (--device nvidia.com/gpu=N)
+
+# Where a loaded model's port is published. The model servers have NO authentication of their own (the node token does not cover them).
+#   default: this node's address when network is private, 127.0.0.1 (this machine only) when network is any.
+# model_bind: 127.0.0.1    # an IP address; ainode doctor FAILS if it is public, IPv6 global or 0.0.0.0 / :: (on any network)
+publish: bind              # "all" = every interface like the old flux_model.sh; private networks only; doctor only WARNS about it
+
+profiles_dir: profiles         # optional; the node's live profile files (see examples/profiles/); a missing folder means no profiles
+
+load_timeout_seconds: 180      # how long to wait for a model to answer /health before giving up and removing it
+health_interval_seconds: 2
+
+# Disk warnings: a volume is yellow from disk_warn_pct and red from disk_crit_pct (percent used). The web page and node_status show them.
+# disk_warn_pct: 80
+# disk_crit_pct: 90
+
+# Curves on the web page: one reading every history_interval_seconds (5 to 3600, 0 = off). They are also kept in history_file (next to this file; empty = memory only)
+# for history_hours (1 to 168), so a restart or a reboot of the node does not empty them. The page shows the last 30 minutes; node_history can ask for more.
+# history_interval_seconds: 15
+# history_hours: 24
+# history_file: history.jsonl
+# Start model servers with --metrics so the page can show tokens per second, queue and context-memory use (read at the next model load).
+# model_metrics: false
+
+# Network check: LAN (the default gateway is pinged, or lan_check_host) and internet (this name is resolved by DNS and reached on port 443),
+# one reading every network_check_interval_seconds (60 to 86400, 0 = never). Each check can be switched off on the page and back on in its Settings.
+# Both are ON by default, so the node contacts internet_check_host every 15 minutes; change the name, or set the check to false, if you do not want that.
+# network_check_interval_seconds: 900
+# network_check_lan: true
+# network_check_internet: true
+# internet_check_host: one.one.one.one
+# lan_check_host: 172.16.2.1
+# prefs_file: ui_prefs.json
+# Machines this node may fetch model files from with the recipe model_copy_ssh (rsync over ssh; recipes_enabled must be true). Everything here is yours: you make the key
+# (ssh-keygen -t ed25519 -f models.key -N ''), you put its public half on the other machine and you write that machine's host key in known_hosts_file
+# (ssh-keyscan -p 22 172.16.2.20 > models.known, after checking it is the right machine). On the other machine limit the key to reading the model folder:
+#   command="rrsync -ro /mnt/models",restrict ssh-ed25519 AAAA... node-models      (then remote_dir is "/", as rrsync sees it; without rrsync it is the real folder)
+# Paths are relative to this file, without spaces. The node never creates a key and never writes to another machine.
+# ssh_sources:
+#   workstation: {user: models, address: 172.16.2.20, port: 22, key_file: models.key, known_hosts_file: models.known, remote_dir: /}
+# Hugging Face repos this node may download models from with the recipe model_pull (owner/name, exact; recipes_enabled must be true). The node needs internet for it.
+# hf_repos: [unsloth/Qwen3-4B-GGUF]
+# For a restricted repo: a file curl reads (mode 600) with one line:  header = "Authorization: Bearer hf_..."   (the node never reads it, never logs it, never puts it in a command line)
+# hf_token_file: hf.curl
+# This node's OWN DOOR: serve the .gguf files of its preset folders, read-only, to a neighbour node that presents the share token (a token of its own: `ainode token --write config.yaml --share`;
+# it opens nothing but /share/models, and it must differ from token_sha256). With network: any it needs TLS. Every use is in the audit log.
+# model_share: true
+# share_token_sha256: <written by ainode token --write config.yaml --share>
+# Where model_checksum keeps the SHA-256 it computed (the door tells a neighbour from it; a changed file is hashed again). Empty = no cache, so the door shows no hash.
+# hashes_file: model_hashes.json
+# Nodes this node may fetch models from with the recipe model_copy (the other node has model_share: true). token_file: a curl config file, mode 600, one line:
+#   header = "Authorization: Bearer <the share token of that node>"
+# share_peers:
+#   node_c: {address: 10.0.3.1, port: 8080, token_file: node_c.curl}
+# benchmarks_file: benchmarks.jsonl   # results of node_benchmark_start, one JSON line each
+
+# Browsers you trusted on the web page (one entry per browser, only a hash of a secret; list or remove them with `ainode devices`).
+# devices_file: devices.json

@@ -1,0 +1,385 @@
+#!/usr/bin/python3 -I
+# Managed by AI-Launcher-Pro install.sh
+"""ainode-recipe: the ONLY program the AI-Launcher-Pro node may run as root.
+
+It is installed by `install.sh --with-recipes` as /usr/local/sbin/ainode-recipe (root:root, mode 0755) and allowed in sudoers one recipe id at a time:
+
+    <user> ALL=(root) NOPASSWD: /usr/local/sbin/ainode-recipe docker_install, /usr/local/sbin/ainode-recipe docker_group, ...
+
+Rules this script keeps, because it runs as root and the node's user can write the checkout it came from:
+  * The shebang is `#!/usr/bin/python3 -I`: Python's isolated mode. No PYTHON* environment variable, no user site-packages and neither the current
+    directory nor the script's directory on the module search path, so nothing but the standard library can be imported, whatever the caller set up.
+  * It imports NOTHING from the checkout, the virtual environment or the current directory: standard library only, and its own table of recipes below.
+  * It takes exactly one argument, a recipe id from that table. No other text, flag or path is ever used (`--show <id>` only prints the plan; it changes nothing;
+    `--wol-interfaces` only lists the wired interfaces that say they can wake on a magic packet: the node asks it before it plans wol_enable, because ethtool shows that to root only).
+  * It refuses to run unless it is installed safely: it and every directory above it owned by root and not writable by group or others.
+  * Every step is a fixed argument list with absolute command paths (no shell, no PATH lookup), a clean environment and a verify command.
+    The first failing step ends the run; nothing is retried.
+  * The only things taken from the machine are: /etc/os-release, `dpkg --print-architecture`, the user who called sudo (SUDO_USER, set by sudo itself)
+    and the names of the wired network interfaces under /sys/class/net.
+  * Everything it does is written to syslog (ident ainode-recipe), and each step is reported on stdout as one JSON line for the node.
+The same table lives in the node (src/ainode/recipes.py); a test makes sure the two produce the same commands.
+"""
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+try:
+    import syslog
+except ImportError:                                  # pragma: no cover - not on Linux
+    syslog = None
+
+VERSION = 1
+APT = "/usr/bin/apt-get"
+ETHTOOL = "/usr/sbin/ethtool"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive", "HOME": "/root"}
+OUTPUT_TAIL = 1500
+ONE_KEY = (("pub:", 1),)       # `gpg --show-keys --with-colons` prints one `pub:` record per public key: the key file must hold exactly one
+DOCKER_KEY_FPR = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"           # Docker's official repository key (checked against download.docker.com)
+NVIDIA_KEY_FPR = "C95B321B61E88C1809C4F759DDCAE044F796ECB0"           # NVIDIA container toolkit key, from NVIDIA's documentation
+_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_IFACE = re.compile(r"^[a-z][a-z0-9]{0,14}$")
+
+
+class Refused(Exception):
+    """The recipe cannot be run here; the message says why. Nothing was changed."""
+
+
+class Step:
+    def __init__(self, description, argv, verify=None, expect=(), stdin=None, timeout=120.0, exact_lines=()):
+        self.description, self.argv, self.verify, self.expect = description, tuple(argv), tuple(verify) if verify else None, tuple(expect)
+        self.exact_lines = tuple((p, n) for p, n in exact_lines)       # ((prefix, n), ...): exactly n lines of the check's output start with prefix
+        self.stdin, self.timeout = stdin, timeout
+
+    def as_dict(self):
+        return {"description": self.description, "argv": list(self.argv), "stdin": self.stdin,
+                "verify": {"argv": list(self.verify), "expect": list(self.expect), "exact_lines": [list(x) for x in self.exact_lines]} if self.verify else None,
+                "timeout": self.timeout}
+
+
+# ── facts: the only things read from the machine ──────────────────────────────────────────────────
+def parse_os_release(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, _, value = line.partition("=")
+            out[key.strip()] = value.strip().strip('"').strip("'")
+    return out
+
+
+def wired_interfaces(sys_root="/sys"):
+    """Physical wired ethernet interfaces: they have a device, are not wireless, are not a cellular modem (`ww*`: wwan0, wwp0s20f0u6...)
+    and have the Ethernet type. (A modem looks like a wired interface to sysfs: type 1 and a device behind it.)"""
+    base = os.path.join(sys_root, "class/net")
+    names = []
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return []
+    for name in entries:
+        d = os.path.join(base, name)
+        if not _IFACE.match(name) or name == "lo" or name.startswith("ww") or not os.path.exists(os.path.join(d, "device")):
+            continue
+        if os.path.exists(os.path.join(d, "wireless")) or os.path.exists(os.path.join(d, "phy80211")):
+            continue
+        try:
+            with open(os.path.join(d, "type")) as f:
+                if f.read().strip() != "1":
+                    continue
+        except OSError:
+            continue
+        names.append(name)
+    return names
+
+
+class Facts:
+    """What the recipes may know about the machine. Tests give their own."""
+
+    def __init__(self, run=None, os_release_path="/etc/os-release", sys_root="/sys", sudo_user=None):
+        self._run, self._os_release_path, self._sys_root = run or _run_capture, os_release_path, sys_root
+        self._sudo_user = sudo_user
+
+    def os_release(self):
+        try:
+            with open(self._os_release_path) as f:
+                return parse_os_release(f.read())
+        except OSError:
+            raise Refused("cannot read /etc/os-release: the distribution is unknown")
+
+    def arch(self):
+        rc, out = self._run(["/usr/bin/dpkg", "--print-architecture"])
+        if rc != 0:
+            raise Refused("cannot ask dpkg for the architecture: this recipe is for Debian and Ubuntu only")
+        return out.strip()
+
+    def user(self):
+        name = self._sudo_user if self._sudo_user is not None else os.environ.get("SUDO_USER", "")
+        if not _USER.match(name or "") or name == "root":
+            raise Refused("this recipe needs the unprivileged user who called sudo (SUDO_USER); it was not set to a normal user name")
+        try:
+            uid = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            raise Refused(f"the user '{name}' does not exist")
+        if uid < 1000:
+            raise Refused(f"'{name}' is a system account (uid {uid}): recipes only act for a normal user")
+        return name
+
+    def interfaces(self):
+        """The wired interfaces whose card says it can wake on a magic packet: `ethtool <if>` shows `Supports Wake-on: pumbg` (a `g` among the letters).
+        ethtool only shows that to root; ethtool itself must be installed."""
+        found = []
+        for name in wired_interfaces(self._sys_root):
+            try:
+                rc, text = self._run([ETHTOOL, name])
+            except FileNotFoundError:
+                raise Refused("ethtool is not installed (sudo apt install ethtool): without it nobody can tell which interface supports Wake-on-LAN")
+            letters = wol_support(text) if rc == 0 else None
+            if letters is None and os.geteuid() != 0:
+                raise Refused("which interface supports Wake-on-LAN can only be read as root: run this through sudo")
+            if letters and "g" in letters:
+                found.append(name)
+        return found
+
+
+def wol_support(text):
+    """The letters after `Supports Wake-on:` in ethtool's output (None when the line is not there)."""
+    m = re.search(r"^\s*Supports Wake-on:\s*(\S+)", text, re.M)
+    return m.group(1) if m else None
+
+
+def _run_capture(argv):
+    p = subprocess.run(argv, capture_output=True, text=True, env=ENV, shell=False, timeout=30)
+    return p.returncode, p.stdout
+
+
+# ── recipes ───────────────────────────────────────────────────────────────────────────────────────
+def _docker_repo(facts):
+    osr = facts.os_release()
+    distro = osr.get("ID", "")
+    if distro not in ("debian", "ubuntu"):
+        raise Refused(f"docker_install supports Debian and Ubuntu only (this is '{distro or 'unknown'}'); install Docker by hand from https://docs.docker.com/engine/install/")
+    codename = osr.get("UBUNTU_CODENAME") or osr.get("VERSION_CODENAME") or ""
+    if not re.fullmatch(r"[a-z]{3,20}", codename):
+        raise Refused("the distribution release name (VERSION_CODENAME) is missing from /etc/os-release")
+    arch = facts.arch()
+    if arch not in ("amd64", "arm64"):
+        raise Refused(f"docker_install supports amd64 and arm64 only (this is '{arch}')")
+    return distro, codename, arch
+
+
+def docker_install(facts):
+    distro, codename, arch = _docker_repo(facts)
+    sources = ("Types: deb\n"
+               f"URIs: https://download.docker.com/linux/{distro}\n"
+               f"Suites: {codename}\n"
+               "Components: stable\n"
+               f"Architectures: {arch}\n"
+               "Signed-By: /etc/apt/keyrings/docker.asc\n")
+    return [
+        Step("refresh the package lists", [APT, "update"], timeout=900),
+        Step("install the tools needed to fetch the repository key", [APT, "install", "-y", "--no-remove", "ca-certificates", "curl", "gnupg"], timeout=1800),
+        Step("create /etc/apt/keyrings", ["/usr/bin/install", "-m", "0755", "-d", "/etc/apt/keyrings"]),
+        Step("download Docker's repository key (https) and check its fingerprint",
+             ["/usr/bin/curl", "-fsSL", "--proto", "=https", "--tlsv1.2", f"https://download.docker.com/linux/{distro}/gpg", "-o", "/etc/apt/keyrings/docker.asc"],
+             verify=["/usr/bin/gpg", "--show-keys", "--with-colons", "/etc/apt/keyrings/docker.asc"], expect=[DOCKER_KEY_FPR], exact_lines=ONE_KEY, timeout=120),
+        Step("make the key readable by apt", ["/usr/bin/chmod", "a+r", "/etc/apt/keyrings/docker.asc"]),
+        Step(f"add Docker's official {distro} repository ({codename}, {arch})", ["/usr/bin/tee", "/etc/apt/sources.list.d/docker.sources"], stdin=sources),
+        Step("refresh the package lists again", [APT, "update"], timeout=900),
+        Step("install Docker Engine", [APT, "install", "-y", "--no-remove", "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin"],
+             verify=["/usr/bin/docker", "--version"], expect=["Docker version"], timeout=1800),
+        Step("start Docker now and at every boot", ["/usr/bin/systemctl", "enable", "--now", "docker.service"],
+             verify=["/usr/bin/systemctl", "is-active", "docker.service"], expect=[" active "]),
+    ]
+
+
+def docker_group(facts):
+    user = facts.user()
+    return [Step(f"add {user} to the docker group", ["/usr/sbin/usermod", "-aG", "docker", user],
+                 verify=["/usr/bin/id", "-nG", user], expect=[" docker "])]
+
+
+def nvidia_container_toolkit(facts):
+    sources = ("Types: deb\n"
+               "URIs: https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH)\n"
+               "Suites: /\n"
+               "Signed-By: /usr/share/keyrings/nvidia-container-toolkit.asc\n")
+    return [
+        Step("refresh the package lists", [APT, "update"], timeout=900),
+        Step("install the tools needed to fetch the repository key", [APT, "install", "-y", "--no-remove", "ca-certificates", "curl", "gnupg"], timeout=1800),
+        Step("create /usr/share/keyrings", ["/usr/bin/install", "-m", "0755", "-d", "/usr/share/keyrings"]),
+        Step("download NVIDIA's repository key (https) and check its fingerprint",
+             ["/usr/bin/curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "https://nvidia.github.io/libnvidia-container/gpgkey", "-o", "/usr/share/keyrings/nvidia-container-toolkit.asc"],
+             verify=["/usr/bin/gpg", "--show-keys", "--with-colons", "/usr/share/keyrings/nvidia-container-toolkit.asc"], expect=[NVIDIA_KEY_FPR], exact_lines=ONE_KEY, timeout=120),
+        Step("make the key readable by apt", ["/usr/bin/chmod", "a+r", "/usr/share/keyrings/nvidia-container-toolkit.asc"]),
+        Step("add NVIDIA's container toolkit repository", ["/usr/bin/tee", "/etc/apt/sources.list.d/nvidia-container-toolkit.sources"], stdin=sources),
+        Step("refresh the package lists again", [APT, "update"], timeout=900),
+        Step("install nvidia-container-toolkit", [APT, "install", "-y", "--no-remove", "nvidia-container-toolkit"],
+             verify=["/usr/bin/nvidia-ctk", "--version"], expect=["version"], timeout=1800),
+        Step("register the nvidia runtime in Docker's configuration", ["/usr/bin/nvidia-ctk", "runtime", "configure", "--runtime=docker"]),
+        Step("restart Docker (running containers stop)", ["/usr/bin/systemctl", "restart", "docker.service"],
+             verify=["/usr/bin/systemctl", "is-active", "docker.service"], expect=[" active "], timeout=300),
+        Step("create /etc/cdi", ["/usr/bin/install", "-m", "0755", "-d", "/etc/cdi"]),
+        Step("write the CDI specification for the installed NVIDIA driver", ["/usr/bin/nvidia-ctk", "cdi", "generate", "--output=/etc/cdi/nvidia.yaml"],
+             verify=["/usr/bin/test", "-s", "/etc/cdi/nvidia.yaml"]),
+    ]
+
+
+def amd_gpu_access(facts):
+    user = facts.user()
+    return [Step(f"add {user} to the groups video and render", ["/usr/sbin/usermod", "-aG", "video,render", user],
+                 verify=["/usr/bin/id", "-nG", user], expect=[" video ", " render "])]
+
+
+WOL_UNIT = ("[Unit]\n"
+            "Description=Enable Wake-on-LAN (magic packet) on %i\n"
+            "After=network.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/sbin/ethtool -s %i wol g\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n")
+
+
+def wol_enable(facts):
+    interfaces = facts.interfaces()
+    if not interfaces:
+        raise Refused("no wired network interface that supports Wake-on-LAN (a magic packet, `g` in `Supports Wake-on`) was found; "
+                      "cellular modems (wwan0) and wireless cards are never offered")
+    steps = [Step("write the unit that turns Wake-on-LAN on at every boot", ["/usr/bin/tee", "/etc/systemd/system/ainode-wol@.service"], stdin=WOL_UNIT),
+             Step("reload systemd", ["/usr/bin/systemctl", "daemon-reload"])]
+    for name in interfaces:
+        steps.append(Step(f"enable Wake-on-LAN on {name} now and at every boot", ["/usr/bin/systemctl", "enable", "--now", f"ainode-wol@{name}.service"],
+                          verify=[ETHTOOL, name], expect=["Wake-on: g "]))
+    return steps
+
+
+RECIPES = {"docker_install": docker_install, "docker_group": docker_group, "nvidia_container_toolkit": nvidia_container_toolkit,
+           "amd_gpu_access": amd_gpu_access, "wol_enable": wol_enable}
+
+
+def plan_of(recipe_id, facts):
+    return [s.as_dict() for s in RECIPES[recipe_id](facts)]
+
+
+# ── safety checks ─────────────────────────────────────────────────────────────────────────────────
+def check_install_path(path, owner_uid=0, stop_at="/"):
+    """The helper and every directory above it must belong to `owner_uid` and not be writable by group or others;
+    otherwise someone who is not root could replace what root is about to run. Raises Refused."""
+    real = os.path.realpath(path)
+    stop = os.path.realpath(stop_at)
+    current = real
+    while True:
+        st = os.stat(current)
+        if st.st_uid != owner_uid:
+            raise Refused(f"{current} is not owned by the {'root' if owner_uid == 0 else 'expected'} user: not running")
+        if st.st_mode & 0o022:
+            raise Refused(f"{current} is writable by its group or by others: not running")
+        if current == stop or current == os.path.dirname(current):
+            return
+        current = os.path.dirname(current)
+
+
+# ── running ───────────────────────────────────────────────────────────────────────────────────────
+def log(level, message):
+    if syslog is not None:
+        syslog.syslog(level, message)
+
+
+def run_step(argv, stdin, timeout):
+    try:
+        p = subprocess.run(list(argv), input=stdin, capture_output=True, text=True, timeout=timeout, env=ENV, shell=False)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", f"command not found: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout:g}s"
+
+
+def emit(out, **event):
+    out.write(json.dumps(event) + "\n")
+    out.flush()
+
+
+def execute(recipe_id, steps, who, out, runner=run_step):
+    """Run the steps in order; stop at the first failure. Returns the exit code (0 = all steps ran and passed their check)."""
+    log(syslog.LOG_NOTICE if syslog else 0, f"recipe {recipe_id} started for {who}: {len(steps)} step(s)")
+    for n, step in enumerate(steps, 1):
+        log(syslog.LOG_INFO if syslog else 0, f"recipe {recipe_id} step {n}/{len(steps)}: {' '.join(step.argv)}")
+        rc, so, se = runner(step.argv, step.stdin, step.timeout)
+        text = (so + se).strip()
+        error, verified = None, None
+        if rc != 0:
+            error = (se.strip().splitlines() or [f"exit code {rc}"])[-1]
+        elif step.verify:
+            vrc, vso, vse = runner(step.verify, None, 60.0)
+            seen = " " + " ".join((vso + vse).split()) + " "
+            verified = (vrc == 0 and all(e in seen for e in step.expect)       # `seen` is the output on one line with a space at each end
+                        and all(sum(1 for ln in (vso + vse).splitlines() if ln.startswith(prefix)) == n for prefix, n in step.exact_lines))
+            if not verified:
+                error = f"the step ran but its check failed ({' '.join(step.verify)})"
+        emit(out, event="step", n=n, of=len(steps), argv=list(step.argv), exit=rc, output=text[-OUTPUT_TAIL:], verified=verified, error=error)
+        if error:
+            log(syslog.LOG_ERR if syslog else 0, f"recipe {recipe_id} step {n} failed: {error}")
+            emit(out, event="done", ok=False)
+            return 1
+    log(syslog.LOG_NOTICE if syslog else 0, f"recipe {recipe_id} finished ok")
+    emit(out, event="done", ok=True)
+    return 0
+
+
+def main(argv, facts=None, out=None, err=None, runner=run_step, path=None, owner_uid=0, geteuid=os.geteuid, stop_at="/"):
+    out, err = out or sys.stdout, err or sys.stderr
+
+    def refuse(message, who="?"):
+        log(syslog.LOG_WARNING if syslog else 0, f"refused ({who}): {message}")
+        err.write(f"ainode-recipe: {message}\n")
+        return 2
+
+    args = list(argv[1:])
+    if len(args) == 2 and args[0] == "--show" and args[1] in RECIPES:           # prints the plan, changes nothing, needs no root
+        try:
+            plan = plan_of(args[1], facts or Facts())
+        except Refused as e:
+            return refuse(str(e))
+        emit(out, event="plan", recipe=args[1], version=VERSION, steps=plan)
+        return 0
+    if args == ["--wol-interfaces"]:                                                # read-only question the node asks before it plans wol_enable
+        try:
+            check_install_path(path or os.path.abspath(__file__), owner_uid, stop_at)
+        except (Refused, OSError) as e:
+            return refuse(str(e), os.environ.get("SUDO_USER", "?"))
+        if geteuid() != owner_uid:
+            return refuse("must be run as root, through the sudo rule that install.sh made", os.environ.get("SUDO_USER", "?"))
+        try:
+            names = (facts or Facts()).interfaces()
+        except Refused as e:
+            return refuse(str(e))
+        emit(out, event="wol_interfaces", interfaces=names, version=VERSION)
+        return 0
+    if len(args) != 1 or args[0] not in RECIPES:
+        return refuse(f"expected exactly one recipe id ({', '.join(RECIPES)})")
+    recipe_id = args[0]
+    who = os.environ.get("SUDO_USER", "?")
+    try:
+        check_install_path(path or os.path.abspath(__file__), owner_uid, stop_at)
+    except (Refused, OSError) as e:
+        return refuse(str(e), who)
+    if geteuid() != owner_uid:
+        return refuse("must be run as root, through the sudo rule that install.sh made", who)
+    os.umask(0o022)
+    try:
+        steps = RECIPES[recipe_id](facts or Facts())
+    except Refused as e:
+        return refuse(str(e), who)
+    return execute(recipe_id, steps, who, out, runner)
+
+
+if __name__ == "__main__":
+    if syslog is not None:
+        syslog.openlog("ainode-recipe", syslog.LOG_PID, syslog.LOG_AUTH)
+    sys.exit(main(sys.argv))

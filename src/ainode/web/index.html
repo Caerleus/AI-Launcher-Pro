@@ -1,0 +1,1005 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI node control room</title>
+<style>
+  :root {
+    --bg: #f5f6f4; --card: #ffffff; --ink: #1c2321; --muted: #5d6865; --line: #d9ddd9; --track: #e6e9e6;
+    --ok: #2f7d57; --warn: #a86a00; --crit: #b3261e; --accent: #1f5f8b; --warn-bg: #fff4de; --crit-bg: #fde7e5;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141a18; --card: #1c2422; --ink: #e6ebe8; --muted: #9aa6a1; --line: #2c3633; --track: #2a3330;
+      --ok: #5fbf8f; --warn: #e0a040; --crit: #f0766c; --accent: #6ab0e0; --warn-bg: #3a2f14; --crit-bg: #3d1f1c;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141a18; --card: #1c2422; --ink: #e6ebe8; --muted: #9aa6a1; --line: #2c3633; --track: #2a3330;
+    --ok: #5fbf8f; --warn: #e0a040; --crit: #f0766c; --accent: #6ab0e0; --warn-bg: #3a2f14; --crit-bg: #3d1f1c;
+  }
+  :root[data-theme="light"] { color-scheme: light; } :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 74rem; margin: 0 auto; padding: 16px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 12px; }
+  h1 { font-size: 1.35rem; margin: 0; }
+  h2 { font-size: .8rem; margin: 0 0 8px; color: var(--muted); font-weight: 600; letter-spacing: .02em; }
+  #dot { width: 11px; height: 11px; border-radius: 50%; background: var(--muted); display: inline-block; margin-right: 8px; }
+  #dot.up { background: var(--ok); } #dot.down { background: var(--crit); }
+  .meta { color: var(--muted); font-size: .9rem; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+  .wide { grid-column: 1 / -1; }
+  .banner { border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; border: 1px solid; }
+  .banner.warn { background: var(--warn-bg); border-color: var(--warn); } .banner.crit { background: var(--crit-bg); border-color: var(--crit); }
+  .banner ul { margin: 4px 0 0; padding-left: 1.2rem; }
+  .row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .row + .row { margin-top: 6px; }
+  .label { color: var(--muted); } .val { font-variant-numeric: tabular-nums; text-align: right; }
+  .bar { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; margin: 3px 0 2px; }
+  .bar > i { display: block; height: 100%; background: var(--ok); } .bar.warn > i { background: var(--warn); } .bar.crit > i { background: var(--crit); }
+  .tag { font-size: .75rem; padding: 1px 7px; border-radius: 9px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.warn { color: var(--warn); border-color: var(--warn); } .tag.crit { color: var(--crit); border-color: var(--crit); } .tag.ok { color: var(--ok); border-color: var(--ok); }
+  .sub { font-size: .85rem; color: var(--muted); margin-top: 8px; }
+  .none { color: var(--muted); font-style: italic; }
+  pre { margin: 0; overflow: auto; font: 12.5px/1.4 ui-monospace, Consolas, monospace; max-height: 16rem; }
+  select, input, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  button { cursor: pointer; } button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #login { max-width: 30rem; margin: 10vh auto; } #login form { display: grid; gap: 10px; margin-top: 10px; }
+  #login label { display: grid; gap: 4px; }
+  .err { color: var(--crit); min-height: 1.3em; }
+  footer { margin-top: 16px; display: flex; gap: 12px; align-items: center; color: var(--muted); font-size: .85rem; }
+  .spark { display: block; width: 100%; height: 34px; margin: 2px 0 4px; }
+  .spark path { fill: none; stroke: var(--accent); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
+  .spark path.area { fill: var(--accent); fill-opacity: .12; stroke: none; }
+  .spark.warn path { stroke: var(--warn); } .spark.warn path.area { fill: var(--warn); }
+  .spark.crit path { stroke: var(--crit); } .spark.crit path.area { fill: var(--crit); }
+  .spark line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .curves { display: grid; gap: 4px 20px; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
+  .note { font-size: .85rem; color: var(--muted); margin-top: 6px; }
+  .val.crit { color: var(--crit); }
+  .x { padding: 0 7px; line-height: 1.3; color: var(--muted); border-color: transparent; background: transparent; }
+  .x:hover { color: var(--crit); border-color: var(--line); }
+  details.settings { margin-top: 16px; } details.settings summary { cursor: pointer; color: var(--muted); }
+  details.settings label { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .ctl { display: grid; gap: 10px; }
+  .ctl .slot { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .ctl .slot .head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+  .ctl .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .ctl .steps { color: var(--muted); font-size: .9rem; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  dialog { background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 14px; width: min(64rem, 96vw); max-height: 92vh; overflow: auto; }
+  dialog::backdrop { background: rgba(0, 0, 0, .45); }
+  dialog h2 + div, dialog .row + div { margin-top: 8px; } dialog h2.after { margin-top: 16px; }
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: .85rem; }
+  .benchform { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin-top: 12px; }
+  .benchform label { display: grid; gap: 4px; } .benchform input[type="number"] { width: 7rem; }
+  #shellRisks { white-space: pre-wrap; }
+  .rec { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+  .rec .head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+  .rec pre { white-space: pre-wrap; margin: 0; }
+  [hidden] { display: none !important; }
+  .toprow { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: stretch; margin-bottom: 12px; }
+  .toprow > * { min-height: 5.5rem; } /* room for the three-line "Shell access is ON" message even when the shell is off, so Power keeps its size */
+  #shellBanner { flex: 1 1 26rem; min-width: 0; display: flex; flex-direction: column; } #shellBanner .banner { margin-bottom: 0; flex: 1; }
+  #shellBanner .note:empty { display: none; }
+  .hbtn { display: inline-grid; place-items: center; text-align: center; } /* the hidden ghost sets the width: all three header buttons take the widest label */
+  .hbtn > span { grid-area: 1 / 1; } .hbtn > .ghost { visibility: hidden; }
+  .card.stack { display: flex; flex-direction: column; }
+  .powerbar { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; margin-left: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
+  .powerlabel { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 600; }
+  .info { display: inline-grid; place-items: center; width: 1.4em; height: 1.4em; border: 1px solid var(--muted); border-radius: 50%; font-size: .8rem; font-weight: 400; cursor: help; }
+  .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .acts.end { margin-top: auto; padding-top: 8px; }
+  .split { display: grid; gap: 12px; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+  .split > .card { display: flex; flex-direction: column; }
+  @media (max-width: 52rem) { .split { grid-template-columns: 1fr; } }
+  .popup { width: min(64rem, 96vw); height: min(42rem, 90vh); }
+  dialog.popup.arrows[open] { display: flex; flex-direction: column; overflow: hidden; }
+  .scrollbox { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+  .scrollbox::-webkit-scrollbar { display: none; }
+  .arrow { width: 100%; margin: 4px 0; padding: 4px; line-height: 1; }
+</style>
+</head>
+<body>
+<main>
+<section id="login" class="card" hidden>
+  <h1>AI node</h1>
+  <p>This browser is not trusted yet. Enter the node's token once and this browser is remembered; the token itself is not stored here.</p>
+  <form id="loginForm">
+    <label>Token <input id="token" type="password" autocomplete="off" required></label>
+    <label>Name for this browser <input id="deviceName" maxlength="40" value=""></label>
+    <button class="primary" type="submit">Trust this browser</button>
+    <div id="loginErr" class="err" role="alert"></div>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <header>
+    <h1><span id="dot" aria-hidden="true"></span><span id="title">AI node</span></h1>
+    <span class="meta" id="meta"></span>
+    <button id="shellHdr" class="hbtn" type="button" style="margin-left:auto"><span class="ghost" aria-hidden="true">Turn off shell access</span><span id="shellHdrLabel">Turn on shell access…</span></button>
+    <button id="benchOpen" class="hbtn" type="button"><span class="ghost" aria-hidden="true">Turn off shell access</span><span>Benchmark</span></button>
+    <button id="theme" class="hbtn" type="button" aria-label="Colour theme"><span class="ghost" aria-hidden="true">Turn off shell access</span><span id="themeLabel">Theme: auto</span></button>
+  </header>
+  <div id="banner"></div>
+  <div class="toprow">
+    <div id="shellBanner"></div>
+    <div class="powerbar" role="group" aria-label="Power">
+      <span class="powerlabel">Power <span id="powerInfo" class="info" role="img" tabindex="0" aria-label="About power" title="">i</span></span>
+      <div id="power" class="acts"></div>
+    </div>
+  </div>
+  <div id="powerMsg" class="note" role="status" aria-live="polite"></div>
+  <div class="grid">
+    <section class="card wide"><h2>GPUs</h2><div id="gpus" class="grid"></div>
+      <div class="acts"><button id="hwUpdate" type="button" disabled>Update hardware</button></div>
+      <div id="hwMsg" class="note" role="status" aria-live="polite">After you add, remove or move a graphics card: press Update hardware, restart the node, then reload this page.</div>
+    </section>
+    <div class="split wide">
+      <section class="card" id="controlCard"><h2>Models by card</h2><div id="control"></div><div id="ctlMsg" class="note" role="status" aria-live="polite"></div></section>
+      <section class="card"><h2>Models running</h2><div id="models"></div>
+        <div class="acts end"><button id="disksOpen" type="button">Models on disk</button></div></section>
+    </div>
+    <section class="card"><h2>Temperatures and fans</h2><div id="sensors"></div></section>
+    <section class="card"><h2>CPU and memory</h2><div id="cpu"></div></section>
+    <section class="card"><h2>Disks</h2><div id="disks"></div></section>
+    <section class="card wide" id="enginesCard"><h2>Images and engines</h2>
+      <div id="engines"></div>
+      <form id="engForm" class="acts"><label>Image <input id="engImage" type="text" maxlength="200" required></label><label>Path inside the image (optional) <input id="engPath" type="text" maxlength="200" placeholder="/app/llama-server"></label><button id="engFind" type="submit">Find the engine</button></form>
+      <div id="engMsg" class="note" role="status" aria-live="polite"></div>
+    </section>
+    <section class="card" id="networkCard" hidden><h2>Network</h2><div id="network"></div></section>
+    <section class="card"><h2>Inference</h2><div id="inference"></div></section>
+    <section class="card stack" id="recipesCard"><h2>Recipes</h2><div id="recipesNote" class="note"></div>
+      <div class="acts end"><button id="recOpen" type="button">Recipes</button></div></section>
+    <section class="card wide"><h2 id="curvesTitle">Curves</h2><div id="curves" class="curves"></div></section>
+    <section class="card wide" id="logCard"><h2>Model log</h2>
+      <div class="row"><select id="logPreset" aria-label="Preset whose log to show"></select><button id="logRefresh" type="button">Refresh log</button></div>
+      <pre id="logOut" aria-live="off">Choose a preset.</pre></section>
+    <section class="card wide" id="syslogCard"><h2>System log</h2>
+      <div class="row"><select id="sysSource" aria-label="System log to show"></select><button id="sysRefresh" type="button">Refresh</button></div>
+      <pre id="sysOut" aria-live="off">Choose a log.</pre></section>
+    <section class="card wide" id="detailsCard"><h2>Details</h2>
+      <div class="row" id="detailViews" role="group" aria-label="Details to read"></div>
+      <form id="previewForm" class="row" hidden>
+        <label>Preset <select id="prevPreset"></select></label>
+        <label>Runs on <select id="prevGpu"></select></label>
+        <label>Context <input id="prevCtx" type="number" min="1" inputmode="numeric"></label>
+        <button type="submit">Show the command</button>
+      </form>
+      <h3 id="detailTitle"></h3>
+      <pre id="detailOut" aria-live="polite">Choose a view.</pre></section>
+    <section class="card"><h2>Busiest processes</h2><pre id="procs"></pre></section>
+    <section class="card"><h2>Audit log (last 15)</h2><pre id="audit"></pre></section>
+  </div>
+  <dialog id="shellDlg" class="popup" aria-labelledby="shellDlgTitle">
+    <div class="row"><h2 id="shellDlgTitle">Turn on shell access</h2><button id="shellDlgClose" type="button">Close</button></div>
+    <div id="shellRisks" class="note"></div>
+    <form id="shellForm" class="benchform">
+      <label>Type ACCETTO to accept <input id="shellWord" type="text" autocomplete="off" required></label>
+      <label>Ends <select id="shellUntil"><option value="">No end time</option><option value="90m">In 90 minutes</option><option value="4h">In 4 hours</option><option value="2d">In 2 days</option></select></label>
+      <button class="primary" type="submit">Turn on</button>
+    </form>
+    <div id="shellDlgMsg" class="note" role="status" aria-live="polite"></div>
+  </dialog>
+  <dialog id="bench" class="popup" aria-labelledby="benchTitle">
+    <div class="row"><h2 id="benchTitle">Benchmark: speed of each preset</h2><button id="benchClose" type="button">Close</button></div>
+    <div id="benchSummary"></div>
+    <form id="benchForm" class="benchform" hidden>
+      <label>Preset <select id="benchPreset"></select></label>
+      <label>Prompt tokens <input id="benchPrompt" type="number" min="16" max="32768" value="512"></label>
+      <label>Tokens to write <input id="benchGen" type="number" min="1" max="1024" value="128"></label>
+      <label>Repeats <input id="benchRepeats" type="number" min="1" max="5" value="3"></label>
+      <button id="benchRun" class="primary" type="submit">Run test</button>
+    </form>
+    <div id="benchMsg" class="note" role="status" aria-live="polite"></div>
+    <h2 class="after">History of tests</h2>
+    <div id="benchHistory"></div>
+  </dialog>
+  <dialog id="disksDlg" class="popup" aria-labelledby="disksTitle">
+    <div class="row"><h2 id="disksTitle">Models on disk</h2><button id="disksClose" type="button">Close</button></div>
+    <div id="modelsDisk"></div>
+  </dialog>
+  <dialog id="recDlg" class="popup arrows" aria-labelledby="recTitle">
+    <div class="row"><h2 id="recTitle">Recipes</h2><button id="recClose" type="button">Close</button></div>
+    <button id="recUp" class="arrow" type="button" aria-label="Scroll up">&#9650;</button>
+    <div id="recList" class="scrollbox" tabindex="0" aria-label="Recipes"><div id="recipes"></div></div>
+    <button id="recDown" class="arrow" type="button" aria-label="Scroll down">&#9660;</button>
+  </dialog>
+  <dialog id="prof" class="popup" aria-labelledby="profTitle">
+    <div class="row"><h2 id="profTitle">Profile</h2><button id="profClose" type="button">Close</button></div>
+    <form id="profForm" class="benchform">
+      <label>Name <input id="profId" type="text" maxlength="32" pattern="[a-z0-9][a-z0-9_\-]*" title="Lower-case letters, digits, - and _" required></label>
+      <label>Description <input id="profDesc" type="text" maxlength="120"></label>
+      <div id="profSteps" style="flex-basis:100%"></div>
+      <button id="profAdd" type="button">Add a step</button>
+      <button id="profSave" class="primary" type="submit">Save profile</button>
+    </form>
+    <div id="profMsg" class="note" role="status" aria-live="polite"></div>
+  </dialog>
+  <details class="settings" id="settings"><summary>Settings</summary>
+    <label><input type="checkbox" id="setLan"> Check the local network (the router) every few minutes</label>
+    <label><input type="checkbox" id="setInternet"> Check the internet and DNS every few minutes</label>
+    <div class="note" id="setNote">A check you switch off stops measuring. Switch it back on here.</div></details>
+  <footer><span id="updated"></span><button id="forget" type="button">Forget this browser</button><span id="footerNote">Read-only page: models are loaded and stopped from MCP clients such as Flux.</span></footer>
+</div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const gib = b => (b / 2 ** 30).toFixed(b >= 100 * 2 ** 30 ? 0 : 1) + " GiB";
+const mb = m => m == null ? null : (m >= 1024 ? (m / 1024).toFixed(1) + " GiB" : m + " MiB");
+const NA = "not available";
+// Theme: auto follows the system; light and dark are chosen with the button and remembered (storage may be blocked: then it is per visit).
+const THEMES = ["auto", "light", "dark"];
+function setTheme(t) { if (t === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t; $("themeLabel").textContent = "Theme: " + t; }
+let theme = "auto"; try { theme = localStorage.getItem("ainode-theme") || "auto"; } catch (e) {}
+if (!THEMES.includes(theme)) theme = "auto";
+let timer = null, busy = false;
+
+async function api(action, params) {
+  const q = params ? "?" + new URLSearchParams(params) : "";
+  const r = await fetch("/api/" + action + q, { credentials: "same-origin" });
+  if (r.status === 401) throw Object.assign(new Error("login"), { login: true });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j.result;
+}
+const safe = async (action, params) => { try { return await api(action, params); } catch (e) { if (e.login) throw e; return { __error: e.message }; } };
+
+function row(label, value, cls) { const r = el("div", "row"); r.append(el("span", "label", label), el("span", "val" + (cls ? " " + cls : ""), value ?? NA)); return r; }
+function bar(pct, level) { const b = el("div", "bar" + (level && level !== "ok" ? " " + level : "")); const i = el("i"); i.style.width = Math.max(0, Math.min(100, pct || 0)) + "%"; b.append(i); b.setAttribute("role", "img"); b.setAttribute("aria-label", Math.round(pct || 0) + " percent"); return b; }
+function tag(level) { return el("span", "tag " + level, level === "crit" ? "critical" : level); }
+function fill(node, ...kids) { node.replaceChildren(...kids); }
+function failed(node, data) { if (data && data.__error) { fill(node, el("div", "none", "Could not read: " + data.__error)); return true; } return false; }
+
+const SVGNS = "http://www.w3.org/2000/svg";
+let HIST = null;
+function series(key) { return HIST && HIST.series && HIST.series[key] ? HIST.series[key] : null; }
+function spark(values, level, max) {
+  const svg = document.createElementNS(SVGNS, "svg"); svg.setAttribute("class", "spark" + (level && level !== "ok" ? " " + level : ""));
+  svg.setAttribute("viewBox", "0 0 100 30"); svg.setAttribute("preserveAspectRatio", "none"); svg.setAttribute("aria-hidden", "true");
+  const pts = values.map((v, i) => [i, v]).filter(p => p[1] != null);
+  if (pts.length < 2) return svg;
+  const top = max != null ? max : Math.max(1, ...pts.map(p => p[1]) ) * 1.1, n = values.length - 1 || 1;
+  const x = i => (100 * i / n).toFixed(2), y = v => (29 - 28 * Math.min(v, top) / top).toFixed(2);
+  const base = document.createElementNS(SVGNS, "line"); base.setAttribute("x1", 0); base.setAttribute("x2", 100); base.setAttribute("y1", 29.5); base.setAttribute("y2", 29.5); svg.append(base);
+  let line = "", area = "", gap = true;
+  pts.forEach(([i, v], k) => { const joined = k > 0 && pts[k - 1][0] === i - 1; line += (joined ? "L" : "M") + x(i) + " " + y(v); if (!joined) { if (k > 0) area += "L" + x(pts[k - 1][0]) + " 29Z"; area += "M" + x(i) + " 29L" + x(i) + " " + y(v); } else area += "L" + x(i) + " " + y(v); });
+  area += "L" + x(pts[pts.length - 1][0]) + " 29Z";
+  const a = document.createElementNS(SVGNS, "path"); a.setAttribute("class", "area"); a.setAttribute("d", area);
+  const l = document.createElementNS(SVGNS, "path"); l.setAttribute("d", line); svg.append(a, l);
+  return svg;
+}
+function lastOf(values) { for (let i = values.length - 1; i >= 0; i--) if (values[i] != null) return values[i]; return null; }
+function curve(label, key, unit, max, level) {
+  const v = series(key); if (!v || v.filter(x => x != null).length < 2) return null;
+  const box = el("div"); const cur = lastOf(v), peak = Math.max(...v.filter(x => x != null));
+  box.append(row(label, (Math.round(cur * 10) / 10) + " " + unit + " (peak " + (Math.round(peak * 10) / 10) + ")"), spark(v, level ? level(cur) : "ok", max));
+  return box;
+}
+
+function showGpus(status, boot) {
+  const box = $("gpus");
+  if (failed(box, status)) return;
+  const gpus = status.gpus || [], extra = status.gpus_not_configured || [];
+  if (!gpus.length && !extra.length) return fill(box, el("div", "none", "No GPU is configured on this node (models run on the CPU)."));
+  fill(box, ...gpus.map(g => {
+    const c = el("div", "card");
+    const head = el("div", "row"); head.append(el("strong", "", g.name ? g.name : "GPU " + g.card), el("span", "meta", g.backend + (g.driver_version ? " · driver " + g.driver_version : "")));
+    c.append(head);
+    if (g.available === false) { c.append(el("div", "none", g.reason || NA)); return c; }
+    const used = g.used_mb, total = g.total_mb, pct = used != null && total ? 100 * used / total : null;
+    c.append(row("Video memory", used != null && total != null ? mb(used) + " of " + mb(total) : (total != null ? mb(total) + " total, usage " + NA : NA)));
+    if (pct != null) c.append(bar(pct, pct >= 95 ? "crit" : pct >= 85 ? "warn" : "ok"));
+    c.append(row("Load", g.utilization_pct != null ? g.utilization_pct + " %" : NA));
+    if (g.utilization_pct != null) c.append(bar(g.utilization_pct));
+    c.append(row("Temperature", g.temperature_c != null ? g.temperature_c + " °C" : NA, g.temperature_c >= 90 ? "crit" : ""));
+    c.append(row("Power", g.power_w != null ? g.power_w + " W" : NA));
+    const bars = Object.values((boot && boot.gpu_bars) || {}).find(b => b.card === String(g.card));      // read only: what the card's PCI windows show, not a BIOS setting
+    if (bars) for (const [label, on] of [["Above 4G", bars.above_4g], ["Resizable BAR", bars.large_bar]]) {
+      const r = el("div", "row"), v = el("span", "val"); if (on != null) v.append(el("span", "tag " + (on ? "ok" : "crit"), on ? "on" : "off")); else v.textContent = NA;
+      r.append(el("span", "label", label + " (detected)"), v); c.append(r);
+    }
+    const k = "gpu" + g.card, hot = t => t >= 90 ? "crit" : t >= 80 ? "warn" : "ok";
+    [curve("Load over time", k + ".load", "%", 100), curve("Video memory over time", k + ".vram_pct", "%", 100, v => v >= 95 ? "crit" : v >= 85 ? "warn" : "ok"),
+     curve("Temperature over time", k + ".temp", "°C", null, hot)].forEach(x => x && c.append(x));
+    return c;
+  }));
+  extra.forEach(g => box.append(notConfiguredCard(g)));
+}
+// a card the machine has and config.yaml does not use: shown, never enabled
+function notConfiguredCard(g) {
+  const c = el("div", "card"), head = el("div", "row");
+  head.append(el("strong", "", (g.vendor || "GPU") + " · " + (g.pci_address || g.render_node)), el("span", "meta", "not in config.yaml"));
+  c.append(head, el("div", g.usable === false ? "none" : "note", g.usable === false ? "Not usable: " + g.reason : "The machine has this card, but config.yaml does not use it. To use it, add it under gpus (ainode gpus prints the block)."));
+  return c;
+}
+
+function showCpu(status) {
+  const box = $("cpu");
+  if (failed(box, status)) return;
+  const cpu = status.cpu || {}, kids = [];
+  kids.push(row("Processor", cpu.model));
+  const load = cpu.load;
+  kids.push(row("Load", load ? (load.percent != null ? load.percent + " %" : load["1m"] + " / " + load["5m"] + " / " + load["15m"] + " (1, 5, 15 min)") : null));
+  const temp = (cpu.packages || []).map(p => p.temperature_c).filter(t => t != null);
+  kids.push(row("CPU temperature", temp.length ? Math.max(...temp) + " °C" : null));
+  const m = cpu.memory;
+  if (m && m.total_mb != null) { const pct = m.used_mb != null ? 100 * m.used_mb / m.total_mb : null; kids.push(row("Memory", m.used_mb != null ? mb(m.used_mb) + " of " + mb(m.total_mb) : mb(m.total_mb))); if (pct != null) kids.push(bar(pct, pct >= 95 ? "crit" : pct >= 85 ? "warn" : "ok")); } else kids.push(row("Memory", null));
+  const s = cpu.swap;
+  kids.push(row("Swap", s && s.total_mb ? mb(s.used_mb) + " of " + mb(s.total_mb) : (s ? "none" : null)));
+  if (cpu.throttling && cpu.throttling.increased_since_start) kids.push(el("div", "sub", "The CPU has been throttled since the node started."));
+  fill(box, ...kids);
+}
+
+// ── models on disk: the .gguf files in the preset folders, what uses each, and the free space (read-only; reloaded once a minute) ──
+let MD_AT = 0;
+function loadModelsDisk() { MD_AT = Date.now(); return safe("node_models").then(showModelsDisk); }
+function showModelsDisk(m) {
+  const box = $("modelsDisk");
+  if (failed(box, m)) return;
+  const kids = (m.folders || []).map(f => {
+    const r = el("div", "row"), right = el("span", "val", gib(f.models_bytes) + " · unused " + gib(f.unused_bytes) + " · " + (f.free_bytes != null ? gib(f.free_bytes) + " free" : NA));
+    r.append(el("span", "label", f.path + (f.readable ? "" : " (not readable)")), right);
+    return r;
+  });
+  (m.models || []).forEach(x => {
+    const r = el("div", "row"), users = x.used_by.length ? x.used_by.join(", ") : "not used by any preset";
+    r.append(el("span", "label", x.file + (x.shards > 1 ? " (" + x.shards + " parts)" : "")), el("span", x.used_by.length ? "val" : "none", users + " · " + gib(x.size_bytes)));
+    kids.push(r);
+    if (x.shards === 1) kids.push(...checksumBlock(x));          // a split model has one hash per part: not offered here
+  });
+  (m.downloading || []).forEach(d => kids.push(el("div", "note", "Being copied: " + d.file + " (" + d.size_gb + " GB so far)")));
+  (m.missing || []).forEach(p => kids.push(el("div", "note", "Preset " + p.preset + ": its file " + p.file + " is in none of its folders.")));
+  fill(box, ...(kids.length ? kids : [el("div", "none", "No model file in the preset folders.")]));
+}
+
+// ── checksum of one model file: the SHA-256 the node computes (a job, followed here until it ends), optionally compared with the one on the model's page ──
+const CHK = { working: false };
+function chkNote(out, text, bad) { out.textContent = text; out.style.color = bad ? "var(--crit)" : ""; }
+function checksumBlock(x) {
+  const box = el("div", "acts"), input = el("input"), btn = el("button", "", "Checksum"), out = el("div", "note");
+  input.type = "text"; input.size = 44; input.autocomplete = "off"; input.placeholder = "SHA-256 from the model page (optional)";
+  input.setAttribute("aria-label", "Expected SHA-256 of " + x.file);
+  btn.disabled = !CTL.may;
+  out.setAttribute("role", "status"); out.setAttribute("aria-live", "polite");
+  btn.addEventListener("click", () => runChecksum(x, input.value.trim().toLowerCase(), out, btn));
+  box.append(input, btn);
+  return [box, out];
+}
+async function runChecksum(x, expected, out, btn) {
+  if (CHK.working) return;
+  if (expected && !/^[0-9a-f]{64}$/.test(expected)) return chkNote(out, "The hash must be 64 hexadecimal characters, as the model's page shows it.", true);
+  CHK.working = true; btn.disabled = true; chkNote(out, "Computing the SHA-256 of " + x.file + "...");
+  try {
+    const started = await ctlAct("model_checksum", { folder: x.folder, file: x.file, expected: expected || undefined });
+    for (;;) {
+      const j = await api("job_result", { job_id: started.job_id, wait: 20 });
+      if (j.state === "running") { chkNote(out, "Computing the SHA-256 of " + x.file + ": " + (j.phase || "working") + "..."); continue; }
+      if (j.state !== "done") throw new Error(j.error || ("it ended as " + j.state));
+      const r = j.result;
+      chkNote(out, "SHA-256 " + r.sha256 + (r.matches === null ? "" : r.matches ? " · matches the hash on the model's page" : " · DOES NOT match the hash on the model's page"), r.matches === false);
+      break;
+    }
+  } catch (e) { chkNote(out, "Checksum failed: " + e.message, true); }
+  finally { CHK.working = false; btn.disabled = !CTL.may; }
+}
+
+// ── recipes: optional set-up of the machine. A plan shows its exact steps first; nothing runs until the person approves that plan ──
+const REC = { working: false, enabled: false, ui: {} };
+function recNote(out, text, bad) { out.textContent = text || ""; out.style.color = bad ? "var(--crit)" : ""; }
+function recList(title, items) { return items && items.length ? [el("div", "sub", title), ...items.map(t => el("div", "", "· " + t))] : []; }
+function showRecipes(list) {
+  const box = $("recipes");
+  if (failed(box, list)) return;
+  REC.enabled = list.length > 0 && !!list[0].enabled;
+  $("recipesNote").textContent = REC.enabled ? "" : "Recipes are off on this node: the owner sets recipes_enabled: true in config.yaml (a token is required).";
+  if (!box.children.length) fill(box, ...(list.length ? list.map(recipeBlock) : [el("div", "none", "No recipes.")]));
+  Object.values(REC.ui).forEach(u => { u.plan.disabled = REC.working || !(CTL.may && REC.enabled); });
+}
+function recipeBlock(r) {
+  const block = el("div", "rec"), head = el("div", "head"), form = el("div", "acts");
+  head.append(el("strong", "", r.id), el("span", "meta", r.needs_root_helper ? "runs as root, through the helper" : ""));
+  const fields = Object.entries(r.params).map(([name, what]) => {
+    const input = el("input"), label = el("label", "", name + " ");
+    input.type = "text"; input.size = 40; input.autocomplete = "off"; input.placeholder = what; input.setAttribute("aria-label", name + ": " + what);
+    label.append(input); form.append(label);
+    return { name, input };
+  });
+  const plan = el("button", "", "Plan (changes nothing)"), out = el("div", "note"), result = el("div", "");
+  out.setAttribute("role", "status"); out.setAttribute("aria-live", "polite");
+  const ui = { recipe: r, fields, plan, out, result };
+  REC.ui[r.id] = ui;
+  plan.addEventListener("click", () => recipePlan(ui));
+  form.append(plan);
+  block.append(head, el("div", "sub", r.description), form, out, result);
+  return block;
+}
+async function recipePlan(ui) {
+  if (REC.working) return;
+  const params = {};
+  ui.fields.forEach(f => { if (f.input.value.trim()) params[f.name] = f.input.value.trim(); });
+  REC.working = true; ui.plan.disabled = true; ui.result.replaceChildren();
+  recNote(ui.out, "Planning " + ui.recipe.id + " (nothing is changed)...");
+  try { showPlan(ui, await ctlAct("recipe_plan", { recipe: ui.recipe.id, params })); }
+  catch (e) { recNote(ui.out, "Not planned: " + e.message, true); }
+  finally { REC.working = false; ui.plan.disabled = !(CTL.may && REC.enabled); }
+}
+function showPlan(ui, p) {
+  const until = new Date(Date.now() + p.expires_in_seconds * 1000).toLocaleTimeString();
+  const kids = [el("div", "sub", "Plan valid until " + until + " (" + Math.round(p.expires_in_seconds / 60) + " minutes). " + (p.reversible ? "Undo: " + (p.undo || "not needed") : "It cannot be undone."))];
+  kids.push(...recList("Already done", p.already_done), ...recList("Missing (the recipe cannot fix it)", p.missing), ...recList("Would change", p.would_change));
+  p.steps.forEach(s => {
+    kids.push(el("div", "", s.step + ". " + s.description));
+    if (s.runs_as) kids.push(el("div", "sub", s.runs_as));
+    kids.push(el("pre", "", s.argv.join(" ") + (s.verify ? "\n   check: " + s.verify.join(" ") : "")));
+  });
+  kids.push(...recList("After it runs", p.after_apply));
+  if (p.applicable) {
+    const go = el("button", "primary", "Approve and run these " + p.steps.length + " steps");
+    go.disabled = !(CTL.may && REC.enabled);
+    go.addEventListener("click", () => recipeApprove(ui, p));
+    const acts = el("div", "acts"); acts.append(go); kids.push(acts);
+  }
+  ui.result.replaceChildren(...kids);
+  recNote(ui.out, p.applicable ? "Read the steps. Nothing has run yet." : p.note);
+}
+async function recipeApprove(ui, p) {
+  if (REC.working) return;
+  if (!confirm("Run exactly these " + p.steps.length + " steps of " + ui.recipe.id + "? Nothing else runs, and each step is written to the audit log.")) return;
+  REC.working = true; ui.plan.disabled = true; ui.result.replaceChildren();
+  let steps = null;
+  try {
+    const started = await ctlAct("recipe_apply", { plan_id: p.plan_id });
+    for (;;) {
+      const j = await api("job_result", { job_id: started.job_id, wait: 20 });
+      if (j.state === "running") { recNote(ui.out, ui.recipe.id + ": " + (j.phase || "working") + "..."); continue; }
+      steps = j.result ? j.result.steps : null;
+      recNote(ui.out, j.state === "done" ? ui.recipe.id + " done." : ui.recipe.id + " stopped: " + (j.error || j.state), j.state !== "done");
+      break;
+    }
+  } catch (e) { recNote(ui.out, "Not run: " + e.message, true); }
+  finally { REC.working = false; ui.plan.disabled = !(CTL.may && REC.enabled); }
+  if (steps) ui.result.replaceChildren(...steps.map(s => el("div", s.status === "ok" ? "" : "val crit",
+    s.step + ". " + s.description + " — " + s.status + (s.exit_code != null ? " (exit " + s.exit_code + ")" : "") + (s.error ? ": " + s.error : ""))));
+}
+
+function showDisks(d) {
+  const box = $("disks");
+  if (failed(box, d)) return;
+  const kids = [];
+  if (!d.volumes) kids.push(el("div", "none", d.error || NA));
+  (d.volumes || []).forEach(v => {
+    const r = el("div", "row"); const name = el("span", "label", v.mount + (v.label ? " (" + v.label + ")" : ""));
+    const right = el("span", "val", v.used_pct.toFixed(0) + " % · " + gib(v.free_bytes) + " free "); right.append(tag(v.level));
+    r.append(name, right); kids.push(r, bar(v.used_pct, v.level));
+  });
+  const th = d.thresholds; if (th) kids.push(el("div", "sub", "Yellow from " + th.warn_pct + " %, red from " + th.crit_pct + " %."));
+  const heavy = [...(d.model_folders || []).map(f => [f.path + (f.complete ? "" : " (partial count)"), f.bytes]), ...(d.docker_images || []).map(i => ["image " + i.image, i.bytes])];
+  if (heavy.length) { const t = el("div", "sub", "Taking the most room"); kids.push(t); heavy.sort((a, b) => b[1] - a[1]).slice(0, 8).forEach(h => kids.push(row(h[0], gib(h[1])))); }
+  fill(box, ...kids);
+}
+
+function showSensors(status) {
+  const box = $("sensors");
+  if (failed(box, status)) return;
+  const s = status.sensors;
+  if (!s) return fill(box, el("div", "none", "Fans and board temperatures are " + NA + " on this machine (no sensor tool, or this system does not expose them)."));
+  const kids = (s.lines || []).map(l => el("div", "", l));
+  (s.alarms || []).forEach(a => kids.unshift(el("div", "val crit", a)));
+  if ((s.ignored || []).length) kids.push(el("div", "note", "Left out of the alarms by the owner (sensors_ignore): " + s.ignored.join(", ")));
+  fill(box, ...(kids.length ? kids : [el("div", "none", "No readings.")]));
+}
+
+function showModels(status, presets) {
+  const box = $("models"), sel = $("logPreset");
+  if (failed(box, status)) return;
+  if (status.docker_available === false) { $("logCard").hidden = true; return fill(box, el("div", "none", "Docker is not available on this machine, so no model can run in a container.")); }
+  const list = status.containers || [];
+  // the log menu only offers presets that still exist: a container of a removed preset has no log that preset_log can read
+  const known = Array.isArray(presets) ? new Set(presets.map(p => p.id)) : null;
+  const names = list.map(c => c.preset).filter(n => !known || known.has(n));
+  const keep = sel.value;
+  $("logCard").hidden = !names.length;
+  sel.replaceChildren(...names.map(n => { const o = el("option", "", n); o.value = n; return o; }));
+  if (names.includes(keep)) sel.value = keep;
+  fill(box, ...(list.length ? list.map(c => { const r = el("div", "row"); r.append(el("span", "", c.preset), el("span", "val", c.state + (c.port ? " · port " + c.port : "") + (c.gpus && c.gpus.length ? " · GPU " + c.gpus.join(",") : ""))); return r; }) : [el("div", "none", "No model is loaded.")]));
+}
+
+// ── models by card: what runs where, and (when the owner allowed it) load and stop ──────────────
+const CTL = { choice: {}, working: false };
+function ctlNote(text, bad, id) { const n = $(id || "ctlMsg"); n.textContent = text || ""; n.style.color = bad ? "var(--crit)" : ""; }
+async function ctlAct(action, args) {
+  const r = await fetch("/ui/act", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-AINode-UI": "1" }, body: JSON.stringify({ action, args }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ("the node answered " + r.status));
+  return j.result;
+}
+async function ctlRun(label, question, action, args, target) {
+  if (CTL.working || !confirm(question)) return;
+  CTL.working = true; ctlNote(label + "...", false, target);
+  try {
+    const r = await ctlAct(action, args);
+    if (r && r.job_id) {                                                  // a load is a job: follow it until it ends
+      for (;;) {
+        const j = await api("job_result", { job_id: r.job_id, wait: 20 });
+        if (j.state === "running") { ctlNote(label + ": " + (j.phase || "working") + "...", false, target); continue; }
+        if (j.state !== "done") throw new Error(j.error || ("it ended as " + j.state));
+        break;
+      }
+    }
+    ctlNote(label + ": done.", false, target);
+  } catch (e) { ctlNote(label + " failed: " + e.message, true, target); }
+  finally { CTL.working = false; refresh(); }
+}
+function ctlSlot(key, title, sub, running, allowed, may) {
+  const slot = el("div", "slot");
+  const head = el("div", "head"); head.append(el("strong", "", title));
+  if (sub) head.append(el("span", "meta", sub));
+  const here = running.filter(c => c.state === "running"), other = running.filter(c => c.state !== "running");
+  head.append(here.length ? el("span", "tag ok", "running " + here.map(c => c.preset + (c.port ? " :" + c.port : "")).join(", ")) : el("span", "tag", other.length ? other.map(c => c.preset + " " + c.state).join(", ") : "free"));
+  slot.append(head);
+  if (!allowed.length) { slot.append(el("div", "none", "No preset is set up for this card.")); return slot; }
+  const acts = el("div", "acts"), sel = el("select"); sel.setAttribute("aria-label", "Preset to load on " + title);
+  allowed.forEach(p => { const o = el("option", "", p.id + (p.context ? " · ctx " + p.context : "")); o.value = p.id; sel.append(o); });
+  if (CTL.choice[key] && allowed.some(p => p.id === CTL.choice[key])) sel.value = CTL.choice[key]; else if (here.length && allowed.some(p => p.id === here[0].preset)) sel.value = here[0].preset;
+  sel.addEventListener("change", () => { CTL.choice[key] = sel.value; });
+  acts.append(sel);
+  if (may) {
+    const load = el("button", "primary", "Load"), stop = el("button", "", "Stop");
+    load.disabled = stop.disabled = CTL.working; stop.hidden = !running.length;
+    load.addEventListener("click", () => ctlRun("Load " + sel.value + " on " + title,
+      "Load " + sel.value + " on " + title + "?" + (running.length ? " This stops " + running.map(c => c.preset).join(", ") + " first." : "") + " A model can take a minute or more to answer.", "preset_load_start", { preset: sel.value, gpu: key }));
+    stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }));
+    acts.append(load, stop);
+  }
+  if (here.length) { const log = el("button", "", "Log"); log.addEventListener("click", () => { $("logPreset").value = here[0].preset; showLog(); $("logCard").scrollIntoView({ block: "nearest" }); }); acts.append(log); }
+  slot.append(acts);
+  return slot;
+}
+function showControl(info, status, presets, profiles) {
+  const box = $("control");
+  if (failed(box, status)) return;
+  if (presets && presets.__error) return fill(box, el("div", "none", "Could not read the presets: " + presets.__error));
+  const may = !!(info.ui_control && info.mode === "operational");
+  $("footerNote").textContent = may ? "Models can be loaded and stopped from this page. Every click is written to the audit log." : "Read-only page: models are loaded and stopped from MCP clients such as Flux.";
+  if (status.docker_available === false) return fill(box, el("div", "none", "Docker is not available on this machine, so no model can run in a container."));
+  const list = presets || [], cards = status.gpus || [], containers = status.containers || [];
+  const on = k => containers.filter(c => (c.gpus || []).includes(k));
+  const allows = k => list.filter(p => (p.gpus || []).includes(k) || (p.gpus || []).includes("any") && k !== "both" && k !== "cpu");
+  const kids = [];
+  if (!may) kids.push(el("div", "note", info.mode !== "operational" ? "This node is in " + info.mode + " mode: it can show what runs where, not change it." : "Loading and stopping from this page is off. The owner can allow it with ui_control: true in config.yaml (a token is required); an MCP client can always do it."));
+  const slots = el("div", "ctl");
+  cards.forEach(g => slots.append(ctlSlot(String(g.card), "GPU " + g.card, [g.name, g.total_mb != null ? Math.round(g.total_mb / 1024) + " GB" : null].filter(Boolean).join(" · "), on(String(g.card)).filter(c => !(c.gpus || []).includes("cpu")), allows(String(g.card)), may)));
+  if (cards.length > 1 && list.some(p => (p.gpus || []).includes("both"))) slots.append(ctlSlot("both", "All cards together", "a model split over the cards", containers.filter(c => (c.gpus || []).length > 1), allows("both"), may));
+  if (list.some(p => (p.gpus || []).includes("cpu"))) slots.append(ctlSlot("cpu", "CPU", "no GPU memory used", on("cpu"), allows("cpu"), may));
+  if (!slots.children.length) slots.append(el("div", "none", "No GPU is configured on this node."));
+  kids.push(slots);
+  (profiles && !profiles.__error ? profiles : []).forEach(p => {
+    const slot = el("div", "slot"), head = el("div", "head");
+    head.append(el("strong", "", "Profile " + p.id), el("span", "meta", p.description || ""), el("span", "tag" + (p.loaded ? " ok" : ""), p.loaded ? "loaded" : "not loaded"));
+    slot.append(head, el("div", "steps", (p.steps || []).map(s => s.preset + " on " + (s.gpu === "both" ? "all cards" : s.gpu === "cpu" ? "the CPU" : "GPU " + s.gpu)).join("  ·  ")));
+    if (may) {
+      const acts = el("div", "acts"), load = el("button", "primary", "Load profile"), stop = el("button", "", "Stop profile");
+      load.disabled = stop.disabled = CTL.working;
+      load.addEventListener("click", () => ctlRun("Load profile " + p.id, "Load profile " + p.id + "? It stops what runs on the cards it uses, then loads each model in turn (a few minutes).", "profile_load_start", { profile: p.id }));
+      stop.addEventListener("click", () => ctlRun("Stop profile " + p.id, "Stop the models of profile " + p.id + "?", "profile_stop", { profile: p.id }));
+      const edit = el("button", "", "Edit"), gone = el("button", "", "Remove");
+      edit.disabled = gone.disabled = CTL.working;
+      edit.addEventListener("click", () => profOpen(p));
+      gone.addEventListener("click", () => profRemove(p));
+      acts.append(load, stop, edit, gone); slot.append(acts);
+    }
+    kids.push(slot);
+  });
+  PROF.presets = list; PROF.cards = cards;
+  if (may) { const add = el("button", "", "New profile"); add.disabled = CTL.working; add.addEventListener("click", () => profOpen(null)); const row = el("div", "acts"); row.append(add); kids.push(row); }
+  fill(box, ...kids);
+}
+
+function showBanner(status, disks) {
+  const warns = (status && status.warnings) || [], crit = warns.some(w => /critical|0 RPM|throttled/.test(w)) || (disks && disks.volumes || []).some(v => v.level === "crit");
+  const alarms = (status && status.sensors && status.sensors.alarms) || [];
+  const all = [...warns, ...alarms.filter(a => !warns.includes(a))];
+  if (!all.length) return fill($("banner"));
+  const b = el("div", "banner " + (crit ? "crit" : "warn")); b.setAttribute("role", "status");
+  b.append(el("strong", "", all.length + (all.length === 1 ? " thing needs" : " things need") + " attention")); const ul = el("ul"); all.forEach(w => ul.append(el("li", "", w))); b.append(ul);
+  fill($("banner"), b);
+}
+
+function showInference(inf) {
+  const box = $("inference");
+  if (failed(box, inf)) return;
+  const models = inf.models || [];
+  if (!models.length) return fill(box, el("div", "none", "No model is running."));
+  const parts = models.map(m => {
+    const c = el("div"); const h = el("div", "row"); h.append(el("strong", "", m.preset), tag(m.healthy ? "ok" : "crit")); h.lastChild.textContent = m.healthy ? "answers" : "not answering"; c.append(h);
+    if (m.slots) c.append(row("Slots busy", m.slots.busy + " of " + m.slots.total + (m.slots.context ? " · context " + m.slots.context : "")));
+    if (m.metrics) {
+      const sp = m.speed || {};
+      c.append(row("Generating now", sp.generated_tps != null ? sp.generated_tps + " tokens/s" : "idle"), row("Reading prompts now", sp.prompt_tps != null ? sp.prompt_tps + " tokens/s" : "idle"));
+      if (m.metrics.generated_tps_avg != null) c.append(row("Generating, average", Math.round(m.metrics.generated_tps_avg * 10) / 10 + " tokens/s"));
+      if (m.metrics.requests_processing != null) c.append(row("Requests working / waiting", m.metrics.requests_processing + " / " + (m.metrics.requests_deferred || 0)));
+      if (m.metrics.kv_cache_ratio != null) { const p = 100 * m.metrics.kv_cache_ratio; c.append(row("Context memory used", Math.round(p) + " %"), bar(p, p >= 95 ? "crit" : p >= 85 ? "warn" : "ok")); }
+      const g = curve("Generating over time", "model:" + m.preset + ".generated_tps", "tokens/s", null); if (g) c.append(g);
+    } else if (m.note) c.append(el("div", "note", m.note));
+    return c;
+  });
+  fill(box, ...parts);
+}
+
+const NET_LABEL = { lan: "Local network", internet: "Internet and DNS" };
+const hhmm = t => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null;
+async function setPref(key, value) {
+  try { await ctlAct("network_checks_set", { [key]: value }); } catch (e) { $("setNote").textContent = "Could not save: " + e.message; return; }
+  refresh();
+}
+function showNetwork(net) {
+  const card = $("networkCard"), box = $("network");
+  if (!net || net.__error) { card.hidden = true; return; }
+  $("setLan").checked = net.checks.find(c => c.name === "lan").enabled; $("setInternet").checked = net.checks.find(c => c.name === "internet").enabled;
+  const on = net.checks.filter(c => c.enabled);
+  card.hidden = !on.length;
+  fill(box, ...on.map(c => {
+    const r = el("div", "row"); const left = el("span", "label", NET_LABEL[c.name]); const right = el("span", "val");
+    if (c.checked_at == null) right.textContent = "not measured yet";
+    else if (c.ok) { right.textContent = "ok at " + hhmm(c.checked_at); right.className = "val"; }
+    else { right.textContent = "failed at " + hhmm(c.checked_at) + (c.last_ok_at ? " (last good " + hhmm(c.last_ok_at) + ")" : "") + ": " + c.reason; right.className = "val crit"; }
+    const x = el("button", "x", "×"); x.type = "button"; x.title = "Stop this check (switch it back on in Settings)"; x.setAttribute("aria-label", "Stop the " + NET_LABEL[c.name] + " check");
+    x.addEventListener("click", () => setPref("network_" + c.name, false));
+    right.append(" ", x); r.append(left, right); return r;
+  }));
+  box.append(el("div", "note", "One check every " + Math.round(net.interval_seconds / 60) + " minutes."));
+}
+
+function showCurves() {
+  const box = $("curves");
+  if (!HIST) return fill(box, el("div", "none", "Could not read the history."));
+  if (HIST.__error) return fill(box, el("div", "none", "Could not read: " + HIST.__error));
+  if (!HIST.enabled) return fill(box, el("div", "none", "History is off on this node (history_interval_seconds: 0)."));
+  const parts = [curve("CPU load", "cpu.load", "%", 100, v => v >= 95 ? "crit" : v >= 85 ? "warn" : "ok"), curve("CPU temperature", "cpu.temp", "°C", null, t => t >= 90 ? "crit" : t >= 80 ? "warn" : "ok"),
+                 curve("Memory used", "mem.pct", "%", 100, v => v >= 95 ? "crit" : v >= 85 ? "warn" : "ok")];
+  Object.keys(HIST.series).filter(k => k.startsWith("disk:")).forEach(k => parts.push(curve("Disk " + k.slice(5, -4), k, "%", 100, v => v >= 90 ? "crit" : v >= 80 ? "warn" : "ok")));
+  const real = parts.filter(Boolean);
+  const mins = HIST.t.length > 1 ? Math.max(1, Math.round((HIST.t[HIST.t.length - 1] - HIST.t[0]) / 60)) : 0;
+  $("curvesTitle").textContent = "Curves" + (mins ? " (last " + mins + (mins === 1 ? " minute)" : " minutes)") : "");
+  fill(box, ...(real.length ? real : [el("div", "none", "Collecting: the first curves appear after a minute or two.")]));
+}
+
+async function showSysLog() {
+  const source = $("sysSource").value; if (!source) return;
+  const r = await safe("node_logs", { source, lines: 100 });
+  $("sysOut").textContent = r.__error ? "Could not read: " + r.__error : r.error ? "Could not read: " + r.error : (r.lines.length ? r.lines.join("\n") : "(nothing in this log)");
+}
+
+async function showLog() {
+  const preset = $("logPreset").value; if (!preset) return;
+  const r = await safe("preset_log", { preset, lines: 60 });
+  $("logOut").textContent = r.__error ? "Could not read: " + r.__error : (r.log || "(the log is empty)");
+}
+
+let SHELL = { s: { state: "off" } }; // the header button reads the last state the page was given
+function showShell(info) {
+  const box = $("shellBanner"), s = info.shell || { state: "off" };
+  const may = !!(info.ui_control && info.mode === "operational");
+  box.replaceChildren();
+  const text = s.state === "on" ? "Shell access is ON: whoever holds this node's token (an AI assistant, a script) can run any command on this machine as the node's user. Accepted " + s.accepted + (s.until ? "; ends " + new Date(s.until).toLocaleString() + (s.minutes_left != null ? " (" + s.minutes_left + " min left)" : "") : "; no end time") + "."
+             : s.state === "expired" ? "Shell access has ended (" + (s.until ? new Date(s.until).toLocaleString() : "") + "): the node refuses shell_run until the owner sets a new end on the machine (ainode shell --enable)."
+             : "Shell access is off: an AI cannot run commands on this node.";
+  box.append(el("div", "banner " + (s.state === "on" ? "crit" : s.state === "expired" ? "warn" : ""), text));
+  const msg = el("div", "note"); msg.id = "shellMsg"; msg.setAttribute("role", "status"); msg.setAttribute("aria-live", "polite");
+  box.append(msg);
+  // one button in the header: it turns the shell on (the dialog) or off, depending on the state
+  SHELL = { s, may };
+  $("shellHdr").disabled = !may;
+  $("shellHdrLabel").textContent = s.state === "on" ? "Turn off shell access" : "Turn on shell access…";
+}
+function shellOpen(s) {
+  $("shellRisks").textContent = s.risks || "";
+  $("shellWord").value = ""; $("shellUntil").value = ""; $("shellDlgMsg").textContent = "";
+  $("shellDlg").showModal();
+}
+async function shellOn(ev) {
+  ev.preventDefault();
+  if (CTL.working) return;
+  CTL.working = true;
+  const note = (text, bad) => { const n = $("shellDlgMsg"); n.textContent = text; n.style.color = bad ? "var(--crit)" : ""; };
+  note("Turning shell access on...");
+  try {
+    await ctlAct("shell_on", { word: $("shellWord").value, until: $("shellUntil").value });
+    $("shellDlg").close();
+  } catch (e) { note("Not turned on: " + e.message, true); }
+  finally { CTL.working = false; refresh(); }
+}
+$("shellDlgClose").addEventListener("click", () => $("shellDlg").close());
+$("shellForm").addEventListener("submit", shellOn);
+
+// ── benchmark: the speed of each preset, the history of tests and (when the owner allowed it) a new test ──
+const BENCH = { working: false };
+function benchNote(text, bad) { const n = $("benchMsg"); n.textContent = text || ""; n.style.color = bad ? "var(--crit)" : ""; }
+const tps = v => v == null ? NA : String(Math.round(v * 10) / 10);
+const when = s => { const d = s ? new Date(String(s).replace(/([+-]\d\d)(\d\d)$/, "$1:$2")) : null; return d && !isNaN(d) ? d.toLocaleString() : NA; };
+function benchTable(headers, rows) {
+  const wrap = el("div", "tablewrap"), t = el("table"), head = el("tr");
+  headers.forEach(h => head.append(el("th", "", h)));
+  t.append(head);
+  rows.forEach(cells => { const tr = el("tr"); cells.forEach(c => { const td = el("td"); if (c instanceof Node) td.append(c); else td.textContent = c ?? NA; tr.append(td); }); t.append(tr); });
+  wrap.append(t); return wrap;
+}
+const BENCH_HEAD = ["Preset", "GPU", "Prompt tokens", "Reading the prompt (tokens/s)", "Writing (tokens/s)", "Expert cache hits", "Runs", "Tested"];
+function benchRow(r, best) {
+  const w = el("span"); w.append(tps(r.generation_tps) + " "); if (best) w.append(el("span", "tag ok", "fastest"));
+  return [r.preset, (r.gpus || []).join(", ") || NA, r.prompt_tokens ?? r.requested_prompt_tokens, tps(r.prefill_tps), w, r.moe_cache ? Math.round(r.moe_cache.hit_rate * 100) + " %" : NA, r.repeats, when(r.time)];
+}
+async function showBench() {
+  try {
+    const [res, info, presets] = await Promise.all([safe("benchmark_results", { limit: 100 }), safe("node_info"), safe("preset_list")]);
+    const sum = $("benchSummary"), hist = $("benchHistory");
+    sum.replaceChildren(); hist.replaceChildren();
+    if (res.__error) { sum.append(el("div", "none", "Could not read the results: " + res.__error)); }
+    else if (!res.table.length) { sum.append(el("div", "none", "No test has been made on this node yet.")); }
+    else {
+      const best = {};                                           // the fastest writer for each prompt size, the comparison that matters
+      res.table.forEach(r => { const k = r.requested_prompt_tokens; if (!(k in best) || (r.generation_tps || 0) > (best[k].generation_tps || 0)) best[k] = r; });
+      const groups = [...new Set(res.table.map(r => r.requested_prompt_tokens))];
+      groups.forEach(k => { const rows = res.table.filter(r => r.requested_prompt_tokens === k); sum.append(el("div", "sub", "Prompt of about " + k + " tokens"), benchTable(BENCH_HEAD, rows.map(r => benchRow(r, rows.length > 1 && r === best[k])))); });
+      hist.append(benchTable(BENCH_HEAD, res.results.slice().reverse().map(r => benchRow(r, false))));
+    }
+    const may = !!(info.ui_control && info.mode === "operational");
+    $("benchForm").hidden = !may;
+    if (may && !presets.__error) { const keep = $("benchPreset").value; $("benchPreset").replaceChildren(...presets.map(p => new Option(p.id, p.id))); if (keep) $("benchPreset").value = keep; }
+    if (!may && !$("benchMsg").textContent) benchNote("Starting a test from this page is off. The owner can allow it with ui_control: true in config.yaml; an MCP client can always start one.");
+  } catch (e) { if (e.login) { $("bench").close(); refresh(); } else benchNote("Could not read the results: " + e.message, true); }
+}
+async function benchRun(ev) {
+  ev.preventDefault();
+  const preset = $("benchPreset").value;
+  if (BENCH.working || !preset || !confirm("Run a speed test on " + preset + "? It keeps that card busy for a minute or two, so nobody should be using the model meanwhile.")) return;
+  BENCH.working = true; $("benchRun").disabled = true; benchNote("Starting the test...");
+  try {
+    const r = await ctlAct("node_benchmark_start", { preset, prompt_tokens: +$("benchPrompt").value, generate_tokens: +$("benchGen").value, repeats: +$("benchRepeats").value });
+    for (;;) {                                                  // a test is a job, like a load: follow it until it ends
+      const j = await api("job_result", { job_id: r.job_id, wait: 20 });
+      if (j.state === "running") { benchNote("Testing: " + (j.phase || "working") + "..."); continue; }
+      if (j.state !== "done") throw new Error(j.error || ("it ended as " + j.state));
+      break;
+    }
+    benchNote("Test done.");
+  } catch (e) { benchNote("The test failed: " + e.message, true); }
+  finally { BENCH.working = false; $("benchRun").disabled = false; showBench(); }
+}
+$("benchOpen").addEventListener("click", () => { benchNote(""); $("bench").showModal(); showBench(); });
+$("benchClose").addEventListener("click", () => $("bench").close());
+
+// ── the two windows opened by a button: models on disk, and the recipes (scrolled with the arrows, no scrollbar) ──
+$("disksOpen").addEventListener("click", () => { loadModelsDisk().catch(() => {}); $("disksDlg").showModal(); });
+$("disksClose").addEventListener("click", () => $("disksDlg").close());
+const SCROLL = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+$("recOpen").addEventListener("click", () => { $("recList").scrollTop = 0; $("recDlg").showModal(); });
+$("recClose").addEventListener("click", () => $("recDlg").close());
+$("recUp").addEventListener("click", () => $("recList").scrollBy({ top: -160, behavior: SCROLL }));
+$("recDown").addEventListener("click", () => $("recList").scrollBy({ top: 160, behavior: SCROLL }));
+$("shellHdr").addEventListener("click", () => {
+  if (SHELL.s.state === "on") ctlRun("Turn off shell access", "Turn shell access off? An AI can no longer run commands on this node. It stays off after a restart.", "shell_off", {}, "shellMsg");
+  else shellOpen(SHELL.s);
+});
+$("benchForm").addEventListener("submit", benchRun);
+
+// ── profiles: create, change and remove a set of models from the page (the node checks it like the files it reads at start; a replaced or removed file is set aside, never deleted) ──
+const PROF = { presets: [], cards: [], editing: null, working: false };
+function profNote(text, bad) { const n = $("profMsg"); n.textContent = text || ""; n.style.color = bad ? "var(--crit)" : ""; }
+function profGpus(presetId) {
+  const p = PROF.presets.find(x => x.id === presetId), allowed = (p && p.gpus) || [];
+  const all = [...PROF.cards.map(g => [String(g.card), "GPU " + g.card]), ...(PROF.cards.length > 1 ? [["both", "All cards together"]] : []), ["cpu", "CPU"]];
+  const some = all.filter(([k]) => allowed.includes(k) || allowed.includes("any") && k !== "both" && k !== "cpu");
+  return some.length ? some : all;
+}
+function profStep(step) {
+  const row = el("div", "benchform"), preset = el("select"), gpu = el("select"), ctx = el("input"), del = el("button", "", "Remove step");
+  ctx.type = "number"; ctx.min = 512; ctx.step = 1; ctx.placeholder = "preset's own";
+  preset.replaceChildren(...PROF.presets.map(p => new Option(p.id, p.id)));
+  const fillGpu = keep => { const opts = profGpus(preset.value).map(([k, t]) => new Option(t, k)); if (keep && !opts.some(o => o.value === String(keep))) opts.push(new Option("GPU " + keep, String(keep))); gpu.replaceChildren(...opts); if (keep) gpu.value = String(keep); };
+  if (step && step.preset) preset.value = step.preset;
+  fillGpu(step && step.gpu); if (step && step.context) ctx.value = step.context;
+  preset.addEventListener("change", () => fillGpu(gpu.value));
+  del.type = "button"; del.addEventListener("click", () => row.remove());
+  const lab = (t, c) => { const l = el("label", "", t); l.append(c); return l; };
+  row.dataset.step = "1"; row.append(lab("Preset ", preset), lab("Runs on ", gpu), lab("Context ", ctx), del);
+  row._read = () => ({ preset: preset.value, gpu: gpu.value, ...(ctx.value ? { context: +ctx.value } : {}) });
+  return row;
+}
+function profOpen(p) {
+  PROF.editing = p ? p.id : null;
+  $("profTitle").textContent = p ? "Edit profile " + p.id : "New profile";
+  $("profId").value = p ? p.id : ""; $("profId").readOnly = !!p; $("profDesc").value = p ? p.description || "" : "";
+  $("profSteps").replaceChildren(...(p ? p.steps : [{}]).map(profStep));
+  profNote(p ? "The name cannot change. Saving replaces the file; the old one is kept in _to_delete inside the profiles folder." : ""); $("prof").showModal();
+}
+async function profSave(ev) {
+  ev.preventDefault();
+  const steps = [...$("profSteps").children].map(r => r._read());
+  if (PROF.working || CTL.working) return;
+  if (!steps.length) return profNote("Add at least one step.", true);
+  PROF.working = CTL.working = true; $("profSave").disabled = true; profNote("Saving...");
+  try {
+    await ctlAct("profile_save", { id: $("profId").value, description: $("profDesc").value, steps });
+    $("prof").close(); ctlNote("Profile " + $("profId").value + " saved.");
+  } catch (e) { profNote("Not saved: " + e.message, true); }
+  finally { PROF.working = CTL.working = false; $("profSave").disabled = false; refresh(); }
+}
+async function profRemove(p) {
+  if (CTL.working || !confirm("Remove profile " + p.id + "? Its file is set aside in _to_delete (you delete it by hand); the models are not touched.")) return;
+  CTL.working = true; ctlNote("Removing profile " + p.id + "...");
+  try { await ctlAct("profile_trash", { profile: p.id }); ctlNote("Profile " + p.id + " removed."); }
+  catch (e) { ctlNote("Could not remove profile " + p.id + ": " + e.message, true); }
+  finally { CTL.working = false; refresh(); }
+}
+$("profAdd").addEventListener("click", () => $("profSteps").append(profStep(null)));
+$("profClose").addEventListener("click", () => $("prof").close());
+$("profForm").addEventListener("submit", profSave);
+
+// ── Details: the read-only views. They use no new power: GET /api/<action>, which a trusted browser may read. ──
+const DETAIL_VIEWS = [
+  ["Node identity", "node_identity"], ["Peers (Wake-on-LAN)", "node_peers"], ["System", "node_system"], ["Storage", "node_storage"],
+  ["GPUs", "node_gpu"], ["Containers", "node_containers"], ["Images", "node_images"], ["Listening ports", "node_ports"],
+  ["Engines inside images", "image_engines"], ["Preset preview", "preset_preview"],
+];
+function detailText(data) {
+  if (data && data.__error) return "Could not read: " + data.__error;
+  const line = (k, v) => v === null || v === undefined ? k + ": " + NA
+    : typeof v === "object" ? k + ": " + JSON.stringify(v)
+    : typeof v === "string" && v.includes("\n") ? k + ":\n" + v : k + ": " + v;
+  if (Array.isArray(data)) return data.length ? data.map(item => item && typeof item === "object" ? Object.entries(item).map(([k, v]) => line(k, v)).join("  ·  ") : String(item)).join("\n") : "None.";
+  if (data && typeof data === "object") return Object.entries(data).map(([k, v]) => line(k, v)).join("\n");
+  return String(data);
+}
+async function showDetail(label, action, params) {
+  $("detailTitle").textContent = label; $("detailOut").textContent = "Reading...";
+  try { $("detailOut").textContent = detailText(await safe(action, params)); }
+  catch (e) { $("detailOut").textContent = e.login ? "Sign in again to read this." : "Could not read: " + e.message; }
+}
+async function openPreview() {
+  let presets;
+  try { presets = await safe("preset_list"); } catch (e) { presets = { __error: e.login ? "sign in again" : e.message }; }
+  if (presets.__error) { $("detailTitle").textContent = "Preset preview"; $("detailOut").textContent = "Could not read the presets: " + presets.__error; return; }
+  $("prevPreset").replaceChildren(...presets.map(p => new Option(p.id, p.id)));
+  const fillGpus = () => { const p = presets.find(x => x.id === $("prevPreset").value); $("prevGpu").replaceChildren(...((p && p.gpus) || []).map(g => new Option(g, g))); };
+  $("prevPreset").onchange = fillGpus; fillGpus();
+  $("previewForm").hidden = false;
+}
+for (const [label, action] of DETAIL_VIEWS) {
+  const b = el("button", "", label); b.type = "button";
+  b.addEventListener("click", () => action === "preset_preview" ? openPreview() : showDetail(label, action));
+  $("detailViews").append(b);
+}
+$("previewForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const params = { preset: $("prevPreset").value, gpu: $("prevGpu").value };
+  if ($("prevCtx").value) params.context = $("prevCtx").value;
+  showDetail("Preset preview", "preset_preview", params);
+});
+
+// ── images and engines: which llama-server each image runs; find one in an image, or forget one the node found (under ui_control) ──
+function showEngines(info, list) {
+  const may = !!(info.ui_control && info.mode === "operational"), box = $("engines");
+  $("engImage").disabled = $("engPath").disabled = $("engFind").disabled = !may;
+  if (failed(box, list)) return;
+  const kids = [];
+  if (!may) kids.push(el("div", "note", "Changes from this page are off: they need ui_control in config.yaml (see Power)."));
+  if (!list.length) kids.push(el("div", "none", "No image is listed yet."));
+  list.forEach(e => {
+    const r = el("div", "row"), users = e.used_by.length ? " · used by " + e.used_by.join(", ") : "";
+    r.append(el("span", "label", e.image), el("span", "val", e.engine + " · " + e.source + users + (e.present === false ? " · not on this machine" : "")));
+    if (e.source === "registered") {
+      const b = el("button", "", "Forget"); b.disabled = !may;
+      b.addEventListener("click", () => ctlRun("Forget " + e.image, "Forget the engine registered for " + e.image + "? Its presets go back to the default engine path.", "image_engine_forget", { image: e.image }, "engMsg"));
+      r.append(b);
+    }
+    kids.push(r);
+  });
+  fill(box, ...kids);
+}
+$("engForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const image = $("engImage").value.trim(), path = $("engPath").value.trim();
+  if (!image) return;
+  ctlRun("Find the engine in " + image, "Look for llama-server inside " + image + "? The node starts the image for an instant, with no network and no GPU; nothing is downloaded.", "image_engine_register", path ? { image, path } : { image }, "engMsg");
+});
+
+// ── hardware: look at the graphics cards again and write them into config.yaml (under ui_control); the node is NOT restarted ──
+async function updateHardware() {
+  if (CTL.working || !confirm("Look at the graphics cards again and write them into config.yaml? A backup of config.yaml is kept. The node is not restarted.")) return;
+  CTL.working = true; ctlNote("Updating the hardware...", false, "hwMsg");
+  try {
+    const r = await ctlAct("hardware_update", {});
+    ctlNote(r.changed ? r.note : "Hardware is already up to date: nothing changed.", false, "hwMsg");
+  } catch (e) { ctlNote("Update hardware failed: " + e.message, true, "hwMsg"); }
+  finally { CTL.working = false; refresh(); }
+}
+$("hwUpdate").addEventListener("click", updateHardware);
+
+// ── power: turn the node off (one minute, cancellable), suspend it, or wake a peer the owner listed ──
+async function showPower(info) {
+  const may = !!(info.ui_control && info.mode === "operational");
+  const peers = await safe("node_peers");
+  // the notes that used to sit under the buttons now show on the (i) and on each button's own hover text
+  const notes = [];
+  if (!may) notes.push(info.mode !== "operational" ? "This node is in " + info.mode + " mode: it shows its power state, it does not change it." : "Power from this page is off. The owner can allow it with ui_control: true in config.yaml (a token is required); an MCP client can always do it.");
+  if (!info.suspend_enabled) notes.push("Suspend is off on this node (suspend_enabled in config.yaml): some machines do not wake from sleep.");
+  if (peers.__error) notes.push("Could not read the peers: " + peers.__error);
+  else if (!peers.length) notes.push("No peer is listed in the config, so there is nothing to wake from here.");
+  const button = (text, hover, question, action, args, label) => {
+    const b = el("button", "", text); b.disabled = !may; b.title = hover;
+    b.addEventListener("click", () => ctlRun(label, question, action, args, "powerMsg"));
+    return b;
+  };
+  const kids = [button("Turn off in a minute", "Turns this node off in one minute. Its models are stopped first; cancel it within the minute.", "Turn this node off in one minute? Its models are stopped first. Cancel it within the minute.", "node_shutdown", {}, "Turn off"),
+                button("Cancel shutdown", "Cancels a planned shutdown.", "Cancel the planned shutdown?", "node_shutdown_cancel", {}, "Cancel shutdown")];
+  if (info.suspend_enabled) kids.push(button("Suspend", "Puts this node to sleep. Its models are stopped first; it wakes with a magic packet or from the machine itself.", "Put this node to sleep? Its models are stopped first. It wakes with a magic packet from another machine on the LAN, or from a person at the machine.", "node_suspend", {}, "Suspend"));
+  if (!peers.__error) peers.forEach(p => kids.push(button("Wake " + p.name, "Sends a Wake-on-LAN packet to " + p.name + ".", "Send a Wake-on-LAN packet to " + p.name + "?", "node_wake", { peer: p.name }, "Wake " + p.name)));
+  fill($("power"), ...kids);
+  $("powerInfo").title = notes.length ? notes.join("\n") : "Power actions run through the node's own checks. Turn off in a minute stops the models first and can be cancelled.";
+}
+async function refresh() {
+  if (busy) return; busy = true;
+  try {
+    const info = await api("node_info");                                // one probe first: an untrusted browser gets one 401, not six
+    const [status, disks, inv, procs, audit, inf, hist, net, presets, profiles, boot, engines] = await Promise.all([safe("node_status"), safe("node_disks"), safe("node_inventory"), safe("node_processes"), safe("audit_tail", { count: 15 }), safe("node_inference"), safe("node_history", { minutes: 30 }), safe("node_network"), safe("preset_list"), safe("profile_list"), safe("node_boot"), safe("image_engines")]);
+    HIST = hist;
+    $("login").hidden = true; $("app").hidden = false;
+    $("dot").className = "up"; $("title").textContent = info.name ? info.name : "AI node";
+    const up = inv.uptime_seconds; const days = up != null ? Math.floor(up / 86400) + " d " + Math.floor(up % 86400 / 3600) + " h" : null;
+    $("meta").textContent = [info.version && "version " + info.version, info.mode, days && "up " + days, inv.os].filter(Boolean).join(" · ");
+    CTL.may = !!(info.ui_control && info.mode === "operational");
+    $("setLan").disabled = $("setInternet").disabled = !CTL.may;
+    safe("recipe_list").then(showRecipes).catch(() => {});
+    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showInference(inf); showCurves(); showNetwork(net);
+    $("procs").textContent = procs.__error ? "Could not read: " + procs.__error : procs.output;
+    $("audit").textContent = audit.__error ? "Could not read: " + audit.__error : audit.slice().reverse().map(a => a.ts + "  " + a.source + "  " + a.action + (a.ok ? "" : "  FAILED")).join("\n");
+    $("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+    if (!$("sysSource").options.length) { (inv.os && /windows/i.test(inv.os) ? ["node", "system", "application"] : ["node", "docker", "kernel", "system"]).forEach(n => $("sysSource").append(new Option(n, n))); }
+    if ($("sysSource").value && !$("sysOut").dataset.loaded) { $("sysOut").dataset.loaded = "1"; showSysLog(); }
+    if ($("logPreset").value && !$("logOut").dataset.loaded) { $("logOut").dataset.loaded = "1"; showLog(); }
+  } catch (e) {
+    if (e.login) { $("app").hidden = true; $("login").hidden = false; stop(); } else { $("dot").className = "down"; $("updated").textContent = "Cannot reach the node: " + e.message; }
+  } finally { busy = false; }
+}
+function start() { stop(); refresh(); timer = setInterval(() => { if (!document.hidden) refresh(); }, 10000); }
+function stop() { if (timer) clearInterval(timer); timer = null; }
+
+$("loginForm").addEventListener("submit", async ev => {
+  ev.preventDefault(); $("loginErr").textContent = "";
+  const token = $("token").value;
+  try {
+    const r = await fetch("/ui/register", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ name: $("deviceName").value || navigator.platform || "browser" }) });
+    $("token").value = "";                                              // the token is not kept anywhere
+    if (r.status === 401) { $("loginErr").textContent = "That token is not right."; return; }
+    if (!r.ok) { $("loginErr").textContent = (await r.json()).error || "The node refused."; return; }
+    start();
+  } catch (e) { $("loginErr").textContent = "Cannot reach the node: " + e.message; }
+});
+$("forget").addEventListener("click", async () => { await fetch("/ui/forget", { method: "POST", credentials: "same-origin" }); stop(); $("app").hidden = true; $("login").hidden = false; });
+$("theme").addEventListener("click", () => { theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]; setTheme(theme); try { localStorage.setItem("ainode-theme", theme); } catch (e) {} });
+setTheme(theme);
+$("logRefresh").addEventListener("click", showLog);
+$("setLan").addEventListener("change", ev => setPref("network_lan", ev.target.checked));
+$("setInternet").addEventListener("change", ev => setPref("network_internet", ev.target.checked));
+$("sysRefresh").addEventListener("click", showSysLog);
+$("sysSource").addEventListener("change", showSysLog);
+$("logPreset").addEventListener("change", showLog);
+$("deviceName").value = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+fetch("/health").then(r => r.json()).then(j => { if (j.node) document.title = j.node + " · AI node"; }).catch(() => {});
+start();
+</script>
+</body>
+</html>

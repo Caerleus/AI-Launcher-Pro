@@ -1,0 +1,1167 @@
+"""The one layer of functions behind every door.
+
+MCP tools, REST routes and the web page all call `NodeService.dispatch`, so the same permission
+check and the same audit line apply no matter how a call arrives. To add a capability: add a method
+decorated with @action(level) and it appears everywhere.
+"""
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import json
+import os
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from pydantic import ValidationError, validate_call
+
+from . import __version__, buildinfo, cpumon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
+from .audit import AuditLog
+from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, hwconfig, models as models_mod, shellaccess, storage as storage_mod
+from .config import ConfigError, NodeConfig, engine_path_ok
+from .executor import Executor
+from .jobs import JobFailed, JobManager, UnknownJob
+from .launcher import ENGINE_BINARY, BadRequest, Busy, ImageUnavailable, Launcher, LaunchError, ProfileLoadFailed, cards_for, http_get, http_health, http_post_json
+from .permissions import Level, is_allowed
+from .presets import Preset
+from .profiles import Profile, ProfileError, check_profile, set_aside, write_profile
+from .recipes import RecipeEngine, RecipeError, RecipeFailed
+from .wol import WOL_PORT, send_magic_packet
+
+
+class ActionError(Exception):
+    http_status = 500
+
+
+class UnknownAction(ActionError):
+    http_status = 404
+
+
+class PermissionDenied(ActionError):
+    http_status = 403
+
+
+class BadArguments(ActionError):
+    http_status = 422
+
+
+class ActionFailed(ActionError):
+    http_status = 500
+
+
+class UnknownJobError(ActionError):
+    http_status = 404
+
+
+class BusyError(ActionError):
+    http_status = 409
+
+
+SHUTDOWN_BIN = "/usr/sbin/shutdown"
+SHUTDOWN_MESSAGE = "Shutdown-requested-by-ainode"
+SUSPEND_COMMAND = ["sudo", "-n", "/usr/bin/systemctl", "suspend"]         # install.sh allows exactly this (a test keeps the two equal)
+SUSPEND_DELAY_SECONDS = 5.0                                                # time to answer the caller before the machine goes to sleep
+SYSTEMCTL = "/usr/bin/systemctl"
+SUSPEND_COMMAND_SYSTEMD = [SYSTEMCTL, "suspend"]                          # `power: systemd`: no sudo, so this user needs a polkit rule
+POWEROFF_COMMAND_SYSTEMD = [SYSTEMCTL, "poweroff"]                        # same, for node_shutdown
+SHUTDOWN_DELAY_SECONDS = 60.0                                             # node_shutdown waits this long before it powers off, in both modes
+
+
+def action(level: Level):
+    def mark(fn):
+        fn._action_level = level
+        return fn
+    return mark
+
+
+class NodeService:
+    def __init__(self, config: NodeConfig, presets: dict[str, Preset], executor: Executor, audit: AuditLog,
+                 proc_root=None, sys_root=None, health_probe=http_health, sleep=None, profiles: dict[str, Profile] | None = None,
+                 wol_sender=send_magic_packet, dev_root=None, host_root=None, windows_host=None, http_reader=http_get, http_poster=http_post_json):
+        self.config, self.presets, self.executor, self.audit = config, presets, executor, audit
+        self.profiles = profiles or {}
+        # On Windows there is no /proc or /sys: the readers ask PowerShell instead (tests pass a WindowsHost to exercise this on Linux)
+        self._win = windows_host if windows_host is not None else (winsys.WindowsHost(executor) if os.name == "nt" else None)
+        self._wol_sender = wol_sender
+        self.launcher = Launcher(config, presets, executor, health_probe, sleep, proc_root=proc_root or "/proc")
+        self.jobs = JobManager()
+        self._run_later = lambda delay, fn: threading.Timer(delay, fn).start()       # tests replace it
+        self._power_lock, self._power_pending = threading.Lock(), None               # power: systemd keeps the pending shutdown here, so node_shutdown_cancel can stop it
+        self.cpu_monitor = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")        # remembers the throttle counters from the node's start
+        self.recipes = RecipeEngine(config, executor, audit, proc_root=proc_root or "/proc", sys_root=sys_root or "/sys", host_root=host_root or "/", presets=presets)
+        self._sizes = diskmon.SizeCache()
+        self._http_get = http_reader
+        self._http_post = http_poster
+        self.benchmarks = benchmark_mod.Results(config.benchmarks_file)
+        self._bench_lock = threading.Lock()                 # one speed test at a time: two at once would measure each other
+        interval = max(config.history_interval_seconds, 1)
+        self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
+        self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file)
+        self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
+        self._last_counters: dict[str, dict] = {}
+        self.prefs = netcheck.Prefs(config.prefs_file, {"network_lan": config.network_check_lan, "network_internet": config.network_check_internet})
+        self.network = netcheck.NetworkMonitor(config.network_check_interval_seconds, self.prefs, self._check_lan,
+                                               lambda: netcheck.check_internet(self.config.internet_check_host))
+        self._latest_speed: dict[str, dict] = {}
+        self._speed_baseline = fallback.SpeedBaseline()
+        self._gpu_use: dict[str, dict | None] = {}                       # container name -> what its start-up log said about the GPU
+        self._local = threading.local()              # work to do right after the audit line of the current call is written
+        self._inventory_roots = {k: v for k, v in (("proc", proc_root), ("sys", sys_root), ("dev", dev_root)) if v is not None}
+
+    # ── discovery ────────────────────────────────────────────────────────────────────────────────
+    def actions(self) -> dict[str, Callable]:
+        found = {}
+        for name, fn in inspect.getmembers(self, inspect.ismethod):
+            if hasattr(fn, "_action_level"):
+                found[name] = fn
+        return found
+
+    @staticmethod
+    def level_of(fn: Callable) -> Level:
+        return fn._action_level
+
+    # ── the single entrance ──────────────────────────────────────────────────────────────────────
+    def dispatch(self, name: str, args: dict | None, source: str, client: str | None = None, quiet: bool = False) -> Any:
+        """`quiet` (used for a trusted browser's page, which refreshes every few seconds) leaves successful READ calls out of the audit log;
+        failures and every other level are always recorded."""
+        args = dict(args or {})
+        self._local.source = source                 # an action checks who called it (shell_on: the page only)
+        fn = self.actions().get(name)
+        try:
+            if fn is None:
+                raise UnknownAction(f"unknown action '{name}'")
+            level = self.level_of(fn)
+            if not is_allowed(level, self.config.mode, self.config.recipes_enabled, self.config.shell_state() == "on"):
+                shell = self.config.shell_state()
+                why = ("shell access ended at " + self.config.shell_until.isoformat() + ": the owner sets a new end with `ainode shell --enable`" if level is Level.SHELL and self.config.mode.value == "operational" and shell == "expired"
+                       else "shell access is off on this node: the owner turns it on with `ainode shell --enable` on the machine (it shows the risks and asks him to type ACCETTO)" if level is Level.SHELL and self.config.mode.value == "operational"
+                       else "recipes are off on this node (recipes_enabled in its config)" if level is Level.RECIPE and self.config.mode.value == "operational"
+                       else f"the node is in '{self.config.mode.value}' mode")
+                raise PermissionDenied(f"'{name}' needs level {int(level)} ({level.name.lower()}); {why}")
+            self._local.after = []
+            try:
+                result = validate_call(fn)(**args)
+            except (ValidationError, TypeError) as e:
+                raise BadArguments(f"bad arguments for '{name}': {e}") from None
+        except ActionError as e:
+            self._local.after = []
+            self.audit.record(source=source, action=name, args=args, ok=False, error=str(e), client=client)
+            raise
+        if not (quiet and level is Level.READ):
+            self.audit.record(source=source, action=name, args=args, ok=True, client=client)
+        after, self._local.after = self._local.after, []
+        for callback in after:                       # a job starts only now, so its audit lines always come after the call's own line
+            callback()
+        return result
+
+    def _after_audit(self, callback) -> None:
+        pending = getattr(self._local, "after", None)
+        if pending is None:
+            callback()                               # called outside dispatch (direct use in code or tests)
+        else:
+            pending.append(callback)
+
+    # ── level 0: read ────────────────────────────────────────────────────────────────────────────
+    @action(Level.READ)
+    def node_info(self) -> dict:
+        """Who this node is: name, version, the code it really runs (`build`: commit, dirty, behind), mode and where it listens."""
+        c = self.config
+        return {"name": c.name, "version": __version__, "build": buildinfo.cached(self.executor), "mode": c.mode.value, "ui_control": c.ui_control, "suspend_enabled": c.suspend_enabled, "model_share": c.model_share, "shell": shellaccess.describe(c), "bind": str(c.bind), "port": c.port,
+                "network": c.network, "tls": c.tls, "auth": "token" if c.token_sha256 else "none",
+                "cpu_level": self._win.features_level() if self._win else inventory.cpu_info(Path(self._inventory_roots.get("proc", "/proc")))["level"],
+                # what the machine has, not what is enabled: the person decides (`ainode gpus` prints a block to paste). usable is false only for cards known not to work
+                "gpus_detected": [{"card": g["card"], "name": g["name"], "vendor": g["vendor"], "vendor_id": g["vendor_id"], "device_id": g["device_id"],
+                                   "driver": g["driver_version"], "memory_mb": g["total_mb"]} for g in self._win.gpus()] if self._win else
+                                 [{k: g[k] for k in ("render_node", "pci_address", "vendor", "vendor_id", "device_id", "driver", "suggested_backend", "usable", "reason")}
+                                  for g in gpudetect.detect(Path(self._inventory_roots.get("sys", "/sys")), Path(self._inventory_roots.get("dev", "/dev")))]}
+
+    @action(Level.READ)
+    def node_inventory(self) -> dict:
+        """Hardware and network of the machine: the CPU (model, cores, `features` such as avx2 / avx512 / amx as booleans from /proc/cpuinfo, and `level`: baseline < avx < avx2 < avx512 < amx),
+        `accelerators` (NPUs the kernel shows: reported only, `usable_by_node` is always false), memory, interfaces with MAC and IPv6 state."""
+        if self._win:
+            return self._win.inventory()
+        return inventory.collect(**self._inventory_roots)
+
+    @action(Level.READ)
+    def node_identity(self) -> dict:
+        """Who this node is on the network: its name and every interface with MAC, IPv4 address(es), the broadcast address of each network and
+        `wol` (best effort, from sysfs: `supported` / `enabled` tell what the kernel reports, not that the machine will wake)."""
+        if self._win:
+            return {"name": self.config.name, "hostname": socket.gethostname(), **self._win.identity()}
+        sysroot = {"sys": self._inventory_roots["sys"]} if "sys" in self._inventory_roots else {}
+        return {"name": self.config.name, "hostname": socket.gethostname(), **identity.collect(self.executor, **sysroot)}
+
+    @action(Level.READ)
+    def node_peers(self) -> list[dict]:
+        """The neighbours this node may wake with Wake-on-LAN (configured by the owner): name, MAC and the broadcast address of their network."""
+        return [{"name": p.name, "mac": p.mac, "broadcast": str(p.broadcast)} for p in self.config.peers]
+
+    @action(Level.READ)
+    def node_status(self) -> dict:
+        """What is running now: model containers (GPU or cpu, port, state), video memory per GPU, temperatures and fans (with alarms), and `cpu`: temperature,
+        load, frequency, memory and swap, throttling, battery. `warnings` lists what needs attention (the CPU was throttled, ...)."""
+        docker = self.executor.run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=5.0 if self._win else 30.0)       # Docker Desktop without a daemon can hang
+        containers = [{"name": c.name, "preset": c.preset, "state": c.state, "gpus": list(c.gpus), "port": c.port}
+                      for c in self.launcher.containers()] if docker.ok else []
+        gpus, vram, _ = self._gpu_readings()
+        volumes = self._volumes() or []
+        sensors = self.executor.run(["sensors"]) if not self._win else None            # lm-sensors does not exist on Windows (thermal zones are in `cpu`)
+        return {"docker_available": docker.ok, "containers": containers,
+                "vram": vram,                                           # rocm-smi's own numbering (as before); `gpus` below covers every backend
+                "gpus": gpus,
+                "gpus_not_configured": self._gpus_not_configured(),       # cards the machine has that config.yaml does not use yet: shown, never enabled
+                "cpu": (cpu := self._win.cpu_status() if self._win else self.cpu_monitor.read()),
+                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
+                "sensors": hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None,
+                **({} if docker.ok else {"error": docker.stderr.strip() or f"docker exit code {docker.returncode}"})}
+
+    def _gpus_not_configured(self) -> list[dict]:
+        """Linux: the cards sysfs finds that `gpus` in config.yaml does not use. The page lists them so a new card shows up at once, but nothing is enabled:
+        the owner adds the block to config.yaml (`ainode gpus` prints it). Limit: an NVIDIA card set by `index` has no device files, so it is listed here too."""
+        if self._win:
+            return []
+        used = gpudetect.configured_nodes(self.config.gpus)
+        found = gpudetect.detect(Path(self._inventory_roots.get("sys", "/sys")), Path(self._inventory_roots.get("dev", "/dev")))
+        return [{k: g[k] for k in ("render_node", "pci_address", "vendor", "device_id", "suggested_backend", "usable", "reason")} for g in found if g["render_node"] not in used]
+
+    def _gpu_readings(self):
+        """-> (one entry per configured GPU, rocm-smi's own view of video memory, the result of the one rocm-smi call or None)."""
+        if self._win:                                                  # every video controller Windows lists (nothing needs to be configured to see them)
+            return [{"card": g["card"], "backend": "windows", "available": True, "name": g["name"], "vendor": g["vendor"], "driver_version": g["driver_version"],
+                     "total_mb": g["total_mb"], "used_mb": g["used_mb"], "temperature_c": None, "utilization_pct": None, "power_w": None, "temperatures_c": None}
+                    for g in self._win.gpus()], None, None
+        sys_root = self._inventory_roots.get("sys", "/sys")
+        rows, vram = {}, None
+        if not self.config.gpus:                                       # nothing configured: still show what rocm-smi sees, like before
+            r = self.executor.run(gpubackends.ROCM_QUERY)
+            return [], (hardware.parse_vram(r.stdout + "\n" + r.stderr) if r.ok else None), r
+        result = None
+        for backend, cards in gpubackends.backends_in_use(self.config, self.executor, sys_root):
+            for card, reading in backend.read(cards).items():
+                rows[card] = {"card": card, "backend": backend.name, **reading}
+            if backend.name == "rocm":
+                vram, result = backend.last_vram, backend.last_result
+        return [rows[c] for c in sorted(rows, key=int)], vram, result
+
+    @action(Level.READ)
+    def node_system(self) -> dict:
+        """Uptime, memory and disk space (text, as printed by uptime, free and df)."""
+        if self._win:
+            return self._win.system_text()
+        return {"uptime": self._text(["uptime"]), "memory": self._text(["free", "-h"]), "disk": self._text(["df", "-h", "/", "/home"])}
+
+    def _volumes(self) -> list[dict] | None:
+        """Every real filesystem with its space and level; None when the machine will not say."""
+        warn, crit = self.config.disk_warn_pct, self.config.disk_crit_pct
+        if self._win:
+            data = self._win.system_section()
+            return diskmon.windows_volumes(data, warn, crit) if data is not None else None
+        r = self.executor.run(diskmon.DF_ARGV)
+        return diskmon.parse_df(r.stdout, warn, crit) if r.ok else None
+
+    @action(Level.READ)
+    def node_boot(self) -> dict:
+        """How this machine boots (read only): `failed_units`, `boot` (firmware / loader / kernel / initrd / userspace seconds and the total, null while the boot is not finished),
+        `slowest_units` (services and mounts, slowest first: a long `systemd-networkd-wait-online` means a network card that is configured but not plugged in), `containers` (the model
+        containers and their Docker restart policy: anything but `no` starts again after a boot), per GPU `gpu_bars` (`largest_prefetchable_gb`, `large_bar`: true from 4 GB, so Resizable BAR is on; `above_4g`: a window at 4 GiB or above; `card`: the config key of the card)
+        and `iommu` (`groups`, `enabled`, the kernel flags that matter), and `warnings`. A part whose tool is missing is null. Linux only."""
+        if self._win:
+            return {"available": False, "reason": "boot health reads systemd and lspci, which Windows does not have"}
+        run = lambda argv: (r.stdout if (r := self.executor.run(argv, timeout=15.0)).ok else None)     # noqa: E731
+        failed = run(["systemctl", "--failed", "--no-legend", "--plain", "--no-pager"])
+        analyze = run(["systemd-analyze", "--no-pager"])
+        blame = run(["systemd-analyze", "blame", "--no-pager"])
+        names = [c.name for c in self.launcher.containers()]
+        inspected = run(["docker", "inspect", "--format", "{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Status}}", *names]) if names else ""
+        bars = {}
+        for g in gpudetect.detect(Path(self._inventory_roots.get("sys", "/sys")), Path(self._inventory_roots.get("dev", "/dev"))):
+            if g.get("pci_address") and re.fullmatch(r"[0-9a-fA-F:.]+", g["pci_address"]):
+                text = run(["lspci", "-vv", "-s", g["pci_address"]])
+                bars[g["render_node"]] = {"card": next((k for k, files in self.config.gpus.items() if g["render_node"] in files), None), "pci_address": g["pci_address"], **(boot_mod.parse_bars(text) if text else {"largest_prefetchable_gb": None, "large_bar": None, "above_4g": None})}
+        report = {"failed_units": None if failed is None else boot_mod.parse_failed(failed),
+                  "boot": None if analyze is None else boot_mod.parse_analyze(analyze),
+                  "slowest_units": None if blame is None else boot_mod.parse_blame(blame),
+                  "containers": None if inspected is None else boot_mod.parse_restart(inspected),
+                  "gpu_bars": bars,
+                  "iommu": boot_mod.iommu_state(Path(self._inventory_roots.get("proc", "/proc")), Path(self._inventory_roots.get("sys", "/sys")))}
+        return {**report, "warnings": boot_mod.warnings(report)}
+
+    @action(Level.READ)
+    def node_storage(self) -> dict:
+        """The physical side of the storage (read only, Linux): `disks` (model, serial, size, `kind` nvme/ssd/hdd, bus, partitions, and `smart` passed/failed/null), `volume_groups` (LVM, with the
+        disks they sit on and their volumes; read from lsblk, so no root is needed), `swap` (each file or partition with how much is used), `unmounted_filesystems`, `docker` (its folder and the
+        disk that holds it) and `warnings`. `smart` is null where `smartctl` is not installed or the node's user may not run it: `smart_note` says which. Deletes, formats and mounts nothing."""
+        if self._win:
+            return {"available": False, "reason": "this reads lsblk and /proc/swaps, which Windows does not have; node_disks still works"}
+        lsblk = self.executor.run(storage_mod.LSBLK_ARGV, timeout=15.0)
+        built = storage_mod.build(storage_mod.parse_lsblk(lsblk.stdout)) if lsblk.ok else None
+        disks_of_mount, kinds = (built.pop("_disk_of_mount"), built.pop("_kind")) if built else ({}, {})
+        report: dict = built or {"disks": None, "volume_groups": None, "unmounted_filesystems": None}
+        smart_note = None
+        for d in report["disks"] or []:
+            d["smart"] = None
+            dev = f"/dev/{d['name']}"
+            if storage_mod.SMART_DEVICE.fullmatch(dev):
+                r = self.executor.run(["smartctl", "-H", dev], timeout=20.0)
+                d["smart"] = storage_mod.parse_smart(r.stdout) if r.stdout else None
+                if d["smart"] is None and r.returncode != 127:
+                    # needs root: try the one command the owner may have allowed (sudoers line `smartctl -H /dev/<disk>`, see install.sh --with-smart-rule); without the line sudo -n just fails
+                    s = self.executor.run(["sudo", "-n", storage_mod.smartctl_path(), "-H", dev], timeout=20.0)
+                    d["smart"] = storage_mod.parse_smart(s.stdout) if s.stdout else None
+                if d["smart"] is None and smart_note is None:
+                    smart_note = ("smartctl is not installed (package smartmontools)" if r.returncode == 127 else
+                                  "smartctl needs root and no sudoers line allows `smartctl -H` for this node's user: see `install.sh --with-smart-rule`")
+        try:
+            swaps = storage_mod.parse_swaps((Path(self._inventory_roots.get("proc", "/proc")) / "swaps").read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            swaps = None
+        info = self.executor.run(["docker", "info", "--format", "{{.DockerRootDir}}"], timeout=15.0)
+        root = info.stdout.strip() if info.ok and info.stdout.strip().startswith("/") else None
+        disk = storage_mod.disk_under(root, disks_of_mount) if root else None
+        docker = {"root": root, "disk": disk, "disk_kind": kinds.get(disk) if disk else None} if root else None
+        out = {**report, "swap": swaps, "docker": docker, **({"smart_note": smart_note} if smart_note else {})}
+        return {**out, "warnings": storage_mod.warnings({**out, "disks": out["disks"]})}
+
+    @action(Level.READ)
+    def node_disks(self) -> dict:
+        """Disk space: every volume with used percentage and a level (ok, warn from `disk_warn_pct`, crit from `disk_crit_pct`), the size of the
+        folders that hold the models, and the biggest Docker images. Reads only; deletes nothing."""
+        volumes = self._volumes()
+        folders: dict[str, dict] = {}
+        for preset in self.presets.values():
+            for folder in getattr(preset, "folders", []):
+                if folder not in folders and Path(folder).is_dir():
+                    size, complete = self._sizes.size(Path(folder))
+                    folders[folder] = {"path": folder, "bytes": size, "complete": complete}
+        images = []
+        docker = self.executor.run(["docker", "images", "--format", "{{json .}}"], timeout=5.0 if self._win else 30.0)
+        if docker.ok:
+            for line in docker.stdout.splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                size = diskmon.parse_size(row.get("Size"))
+                if size is not None:
+                    images.append({"image": f"{row.get('Repository')}:{row.get('Tag')}", "bytes": size})
+        return {"volumes": volumes, "thresholds": {"warn_pct": self.config.disk_warn_pct, "crit_pct": self.config.disk_crit_pct},
+                "model_folders": sorted(folders.values(), key=lambda f: -f["bytes"]),
+                "docker_images": sorted(images, key=lambda i: -i["bytes"])[:8],
+                **({} if volumes is not None else {"error": "the machine did not give its disk space"})}
+
+    # ── inference numbers, history, logs ────────────────────────────────────────────────────────
+    def _probe_host(self) -> str:
+        return self.launcher._probe_host()
+
+    def _read_models(self, remember: bool = False) -> list[dict]:
+        """One entry per running model container: its health, slots and (when started with --metrics) its counters and the speed since the last reading."""
+        host, out = self._probe_host(), []
+        for c in self.launcher.containers(running_only=True):
+            if c.port is None:
+                continue
+            entry: dict[str, Any] = {"preset": c.preset, "port": c.port, "state": c.state, "gpus": list(c.gpus)}
+            health = self._http_get(host, c.port, "/health")
+            entry["healthy"] = bool(health and health[0] == 200)
+            slots = self._http_get(host, c.port, "/slots")
+            entry["slots"] = inference.parse_slots(slots[1]) if slots and slots[0] == 200 else None
+            metrics = self._http_get(host, c.port, "/metrics")
+            if metrics and metrics[0] == 200 and (numbers := inference.parse_metrics(metrics[1])):
+                entry["metrics"] = numbers
+                entry["speed"] = inference.rates(self._last_counters.get(c.preset), numbers) if remember else None
+                if remember:
+                    self._last_counters[c.preset] = numbers
+            else:
+                entry["metrics"], entry["speed"] = None, None
+                entry["note"] = ("this model server does not give /metrics: start it with --metrics (set `model_metrics: true` in the node's config, "
+                                 "or add --metrics to the preset's args) and load it again" if metrics and metrics[0] in (404, 501) else
+                                 "the model server did not answer /metrics")
+            out.append(entry)
+        return out
+
+    def _gateway(self) -> str | None:
+        if self._win:
+            r = self.executor.run([*winsys.POWERSHELL, "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).NextHop"], timeout=10.0)
+            return r.stdout.strip() if r.ok and netcheck.valid_host(r.stdout.strip()) else None
+        try:
+            return netcheck.gateway_from_route((Path(self._inventory_roots.get("proc", "/proc")) / "net" / "route").read_text())
+        except (OSError, ValueError):
+            return None
+
+    def _check_lan(self) -> tuple[bool, str, str]:
+        host = self.config.lan_check_host or self._gateway()
+        if not host:
+            return False, "", "no default gateway: the machine is not on a network"
+        argv = ["ping", "-n", "1", "-w", "2000", host] if self._win else ["ping", "-c", "1", "-W", "2", host]
+        r = self.executor.run(argv, timeout=10.0)
+        return r.ok, host, "" if r.ok else f"{host} does not answer a ping" + ("" if r.returncode != 127 else " (the ping command is missing on this machine)")
+
+    def _model_warnings(self) -> list[str]:
+        """Models started for a GPU that run on the CPU: by their own start-up log (read once per container) and by a speed far below the usual one."""
+        out = []
+        try:
+            running = {c.name: c for c in self.launcher.containers(running_only=True)}
+        except Exception:
+            return out
+        for name in [n for n in self._gpu_use if n not in running]:              # a container that is gone: forget it and its usual speed
+            del self._gpu_use[name]
+            self._speed_baseline.forget(name.removeprefix(self.config.container_prefix))
+        for name, c in running.items():
+            on_gpu = bool(c.gpus) and c.gpus != ("cpu",)
+            if on_gpu and self._gpu_use.get(name) is None:
+                r = self.executor.run(["docker", "logs", "--tail", "400", name])
+                self._gpu_use[name] = fallback.gpu_use_from_log(r.stdout + r.stderr) if r.ok else None
+            if on_gpu and (w := fallback.on_cpu_warning(c.preset, self._gpu_use.get(name))):
+                out.append(w)
+            elif (slow := self._speed_baseline.slow(c.preset)):
+                out.append(f"model {c.preset} generates {slow[0]} tokens/s, far below its usual {slow[1]}: it may have fallen back to the CPU (or the context is very long)")
+        return out
+
+    @action(Level.READ)
+    def node_network(self) -> dict:
+        """The slow network check: `lan` (the router, or lan_check_host, pinged) and `internet` (DNS plus a connection on port 443), each with `enabled`, the time
+        of the last check, whether it was good, why not, and the last good and last bad times. One reading every `interval_seconds` (15 minutes by default);
+        a switched-off check does not measure. `node_status` warns only after two failures in a row."""
+        return self.network.status()
+
+    @action(Level.READ)
+    def node_inference(self) -> dict:
+        """What each running model server says about its work: health, busy and total slots, and, when it was started with --metrics, tokens per second
+        (average and since the last sample), requests waiting and KV cache use. Read only; it asks the model servers' own /health, /slots and /metrics."""
+        models = self._read_models()
+        for m in models:                                               # the speed is the one the sampler measured last (a single reading has no "since")
+            m["speed"] = self._latest_speed.get(m["preset"]) if m.get("metrics") else None
+        return {"models": models, "metrics_on_new_loads": self.config.model_metrics}
+
+    @action(Level.READ)
+    def node_history(self, minutes: int = 60) -> dict:
+        """The last `minutes` (1 to `history_hours` x 60, default 60 minutes) of readings taken every few seconds: GPU load, temperature and video memory, CPU load and
+        temperature, memory, disk use, and tokens per second of each model. They are kept in history.jsonl too, so a restart of the node does not empty them (hours back
+        to `history_hours`, default 24); empty when the node was started with history_interval_seconds: 0."""
+        minutes = max(1, min(int(minutes), self.config.history_hours * 60))
+        return {"enabled": self.config.history_interval_seconds > 0, **self.history.series(minutes)}
+
+    def sample(self) -> dict:
+        """One flat reading for the history (called by the sampler thread, never by a client)."""
+        values: dict[str, Any] = {}
+        gpus, _, _ = self._gpu_readings()
+        for g in gpus:
+            if g.get("available") is False:
+                continue
+            k = f"gpu{g['card']}"
+            total, used = g.get("total_mb"), g.get("used_mb")
+            values[f"{k}.load"], values[f"{k}.temp"], values[f"{k}.power"] = g.get("utilization_pct"), g.get("temperature_c"), g.get("power_w")
+            values[f"{k}.vram_pct"] = round(100.0 * used / total, 1) if used is not None and total else None
+        cpu = self._win.cpu_status() if self._win else self._sampling_cpu.read()
+        load = cpu.get("load") or {}
+        cores = cpu.get("logical_cores")
+        values["cpu.load"] = load["percent"] if "percent" in load else (round(100.0 * load["1m"] / cores, 1) if "1m" in load and cores else None)   # Linux: 1-minute load per core
+        temps = [p["temperature_c"] for p in cpu.get("packages", []) if p.get("temperature_c") is not None]
+        values["cpu.temp"] = max(temps) if temps else None
+        mem = cpu.get("memory") or {}
+        values["mem.pct"] = round(100.0 * mem["used_mb"] / mem["total_mb"], 1) if mem.get("used_mb") is not None and mem.get("total_mb") else None
+        for v in self._volumes() or []:
+            values[f"disk:{v['mount']}.pct"] = v["used_pct"]
+        for m in self._read_models(remember=True):
+            if m.get("speed"):
+                self._latest_speed[m["preset"]] = m["speed"]
+                self._speed_baseline.record(m["preset"], m["speed"].get("generated_tps"))
+                for kind in ("generated_tps", "prompt_tps"):
+                    values[f"model:{m['preset']}.{kind}"] = m["speed"].get(kind)
+            if m.get("slots"):
+                values[f"model:{m['preset']}.busy_slots"] = m["slots"]["busy"]
+            if m.get("metrics") and m["metrics"].get("kv_cache_ratio") is not None:
+                values[f"model:{m['preset']}.kv_pct"] = round(100 * m["metrics"]["kv_cache_ratio"], 1)
+        return values
+
+    LOG_SOURCES_LINUX = {"node": ["journalctl", "-u", "ainode.service"], "docker": ["journalctl", "-u", "docker.service"],
+                         "kernel": ["journalctl", "-k"], "system": ["journalctl", "-p", "warning"]}
+    LOG_SOURCES_WINDOWS = ("node", "system", "application")
+    LOG_MAX_BYTES = 30_000
+
+    @action(Level.READ)
+    def node_logs(self, source: str = "node", lines: int = 100) -> dict:
+        """The tail of one system log, newest last. `source`: node (this node's own service), docker, kernel, system (warnings and worse) on Linux;
+        node, system, application (warnings and worse) on Windows. `lines` 1 to 300. Only these fixed sources can be read, never a path."""
+        lines = max(1, min(int(lines), 300))
+        if self._win:
+            if source not in self.LOG_SOURCES_WINDOWS:
+                raise BadRequest(f"source must be one of: {', '.join(self.LOG_SOURCES_WINDOWS)}")
+            if source == "node":
+                path = Path(self.config.base_dir) / "service.log"
+                try:
+                    text = "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+                except OSError as e:
+                    return {"source": source, "lines": [], "error": f"cannot read {path}: {e.strerror or e}"}
+            else:
+                script = (f"Get-WinEvent -FilterHashtable @{{LogName='{source.capitalize()}'; Level=1,2,3}} -MaxEvents {lines} -ErrorAction SilentlyContinue | "
+                          "Sort-Object TimeCreated | ForEach-Object { '{0} [{1}] {2}: {3}' -f $_.TimeCreated.ToString('s'), $_.LevelDisplayName, $_.ProviderName, "
+                          "(($_.Message -replace '\\s+',' ') -replace '^(.{300}).*$','$1') }")
+                r = self.executor.run([*winsys.POWERSHELL, script], timeout=30.0)
+                if not r.ok:
+                    return {"source": source, "lines": [], "error": r.stderr.strip() or f"exit code {r.returncode}"}
+                text = r.stdout
+        else:
+            argv = self.LOG_SOURCES_LINUX.get(source)
+            if argv is None:
+                raise BadRequest(f"source must be one of: {', '.join(self.LOG_SOURCES_LINUX)}")
+            r = self.executor.run([*argv, "-n", str(lines), "--no-pager", "-o", "short-iso"], timeout=30.0)
+            if not r.ok:
+                why = r.stderr.strip() or f"exit code {r.returncode}"
+                hint = " (the node's user may need to be in the systemd-journal group)" if r.returncode and "permission" in why.lower() else ""
+                return {"source": source, "lines": [], "error": why + hint}
+            text = r.stdout
+        rows = [ln for ln in text.splitlines() if ln.strip()][-lines:]
+        while rows and sum(len(x) + 1 for x in rows) > self.LOG_MAX_BYTES:
+            rows = rows[1:]
+        return {"source": source, "lines": rows}
+
+    @action(Level.READ)
+    def node_gpu(self) -> dict:
+        """Every configured GPU with its backend (rocm, nvidia, vulkan, intel), memory, temperature, load and power where the driver gives them
+        (`available: false` and a reason where it does not: that never fails the call). `output` is rocm-smi's text, for AMD cards."""
+        gpus, _, r = self._gpu_readings()                       # r: the one rocm-smi call that also fed `gpus`
+        return {"available": bool(r is not None and r.ok) or any(g["available"] for g in gpus),
+                "output": (r.stdout.strip() if r.ok else "rocm-smi is not available") if r is not None else "",
+                "gpus": gpus}
+
+    @action(Level.READ)
+    def node_containers(self) -> list[dict]:
+        """Every Docker container on the machine; `node: true` marks the ones this node manages (name starts with the container prefix)."""
+        rows = self._json_lines(["docker", "ps", "-a", "--format", "{{json .}}"], ("Names", "Image", "Status", "Ports"))
+        prefix = self.config.container_prefix
+        return [{**row, "node": str(row.get("Names") or "").startswith(prefix)} for row in rows]
+
+    @action(Level.READ)
+    def node_images(self) -> list[dict]:
+        """Docker images available on the machine."""
+        return self._json_lines(["docker", "images", "--format", "{{json .}}"], ("Repository", "Tag", "Size", "CreatedSince"))
+
+    @action(Level.READ)
+    def node_ports(self) -> dict:
+        """Listening TCP ports (ss -ltn)."""
+        if self._win:
+            return {"output": self._win.ports_text()}
+        return {"output": self._text(["ss", "-ltn"])}
+
+    @action(Level.READ)
+    def node_processes(self) -> dict:
+        """The 15 busiest processes."""
+        if self._win:
+            return {"output": self._win.processes_text()}
+        text = self._text(["ps", "-eo", "pid,pcpu,pmem,etime,comm", "--sort=-pcpu"])
+        return {"output": "\n".join(text.splitlines()[:16])}
+
+    @action(Level.READ)
+    def preset_log(self, preset: str, lines: int = 40) -> dict:
+        """Last log lines of a preset's container."""
+        try:
+            return self.launcher.logs(preset, lines)
+        except LaunchError as e:
+            raise BadArguments(str(e)) from None
+
+    @action(Level.READ)
+    def job_result(self, job_id: str, wait: int = 40) -> dict:
+        """State of a long operation (such as preset_load_start). Waits up to `wait` seconds (maximum 50); call again while it is running."""
+        try:
+            return self.jobs.result(job_id, wait)
+        except UnknownJob as e:
+            raise UnknownJobError(str(e)) from None
+
+    @action(Level.READ)
+    def preset_list(self) -> list[dict]:
+        """The model presets this node can launch."""
+        return [{"id": p.id, "description": p.description, "port": p.port, "context": p.context, "context_max": p.context_limit,
+                 "gpus": sorted(p.gpus) or ["any"]} for p in self.presets.values()]
+
+    @action(Level.READ)
+    def node_models(self) -> dict:
+        """The model files in the folders the presets list (it searches nowhere else, and not inside sub-folders): for each `.gguf` its size and `used_by`, the presets that use it
+        (a preset's model file, or a `--mmproj /models/<file>` in its args; a model split in shards is one entry, `files` lists them). `used_by: []` means no preset uses it: it may still
+        be something you load by hand, so ask before removing it. `folders` gives, for each folder, how much the models take, how much of that is unused, how much is already set aside in
+        `_to_delete` (`trash_bytes`) and the free space of its disk. `missing` lists presets whose model file is in none of their folders. Read-only: it changes nothing.
+        To free space use the recipe `model_trash` (it moves an unused file into `_to_delete`; the owner deletes that by hand)."""
+        return models_mod.scan(self.presets)
+
+    # ── the node's own door (not an action: the share token, not the main one, opens it; see server.py) ──
+    def share_listing(self) -> list[dict]:
+        """What the door offers: `[{file, size_bytes, sha256}]`; `sha256` is null until `model_checksum` has hashed that file here (the door never hashes while a neighbour waits)."""
+        return [{"file": f["file"], "size_bytes": f["size_bytes"], "sha256": self.hashes.get(f["path"])} for f in models_mod.share_files(self.presets)]
+
+    def share_path(self, file: str):
+        """The path of one file the door may serve, or None."""
+        if not isinstance(file, str) or not models_mod.MODEL_FILE.fullmatch(file):
+            return None
+        return next((f["path"] for f in models_mod.share_files(self.presets) if f["file"] == file), None)
+
+    @action(Level.READ)
+    def model_checksum(self, folder: str, file: str, expected: str | None = None) -> dict:
+        """SHA-256 of one finished model file (a job: a model is many GB, so it takes minutes; follow it with job_result). `folder` is one of the folders `node_models` shows,
+        `file` the .gguf name in it (a `.part` file, still being copied, is refused). With `expected` (the hash on the model's page, 64 lowercase hex characters) the result says
+        whether it `matches`. Nothing is installed and no model file is touched; the result is kept in the node's own cache file (`hashes_file`) so a neighbour node can read it."""
+        home = models_mod.folder_of(self.presets, folder)
+        if home is None:
+            raise BadArguments(f"'{folder}' is not a model folder of the presets: see node_models")
+        if not isinstance(file, str) or not models_mod.MODEL_FILE.fullmatch(file):
+            raise BadArguments("file must be a .gguf file name without directories (a .part file is still being copied)")
+        if expected is not None and not (isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected)):
+            raise BadArguments("expected must be 64 lowercase hexadecimal characters")
+        path = home / file
+        if not path.is_file():
+            raise BadArguments(f"{path} does not exist")
+
+        def work(progress):
+            size = path.stat().st_size
+            try:
+                digest = models_mod.checksum(path, lambda done, total: progress(f"{done * 100 // max(total, 1)} % ({round(done / 1e9, 1)} of {round(total / 1e9, 1)} GB)"))
+            except OSError as e:
+                raise ActionFailed(f"cannot read {path}: {e}") from None
+            self.hashes.put(path, digest)
+            return {"folder": folder, "file": file, "size_bytes": size, "sha256": digest, "matches": None if expected is None else digest == expected}
+        job = self.jobs.start("model_checksum", work, on_finish=lambda j: self.audit.record(source="job", action=f"model_checksum.{j.id}", args={"folder": folder, "file": file},
+                                                                                           ok=j.error is None, error=j.error), start_now=False)
+        self._after_audit(job.launch)
+        return {"job_id": job.id, "state": "started"}
+
+    @action(Level.READ)
+    def image_engines(self) -> list[dict]:
+        """Where llama-server is inside every image the presets use (and every image registered): `engine` is the path the node will run, `source` says who
+        decided it: `config` (engine_paths in config.yaml), `registered` (the node found and checked it: `image_engine_register`) or `default` (the node's own
+        images; a public llama.cpp image that keeps the server in /app needs registering). `present` says whether the image is on this machine."""
+        used: dict[str, list[str]] = {}
+        for p in self.presets.values():
+            for image in engines_mod.images_of(p):
+                used.setdefault(image, []).append(p.id)
+        for image in {**self.launcher.engines.all(), **self.config.engine_paths}:
+            used.setdefault(image, [])
+        rows = []
+        for image in sorted(used):
+            path, source = self.launcher.engine_of(image)
+            rows.append({"image": image, "engine": path or ENGINE_BINARY, "source": source, "used_by": sorted(used[image]),
+                         "present": self.launcher.image_problem(image) is None if not self._win else None})
+        return rows
+
+    @action(Level.READ)
+    def preset_preview(self, preset: str, gpu: str, context: int | None = None) -> dict:
+        """The exact `docker run` that `preset_load_start(preset, gpu, context)` would run, and which llama-server arguments win. Nothing runs and nothing is freed.
+        The node writes its own arguments first (`-ngl 99`, `--flash-attn on`, `--parallel 1`, `--jinja`, cache types), then the preset's `args`, then the backend extras;
+        llama-server reads them in order and the last one wins, so `overridden` lists every node argument a preset replaces (for example `-ngl auto`).
+        `effective` is what the model really runs with. `image_available` says whether the Docker image is on this machine."""
+        if self._win:
+            raise ActionFailed("loading models is not available on Windows yet, so there is nothing to preview")
+        try:
+            plan = self.launcher.plan(preset, gpu, context)
+        except BadRequest as e:
+            raise BadArguments(str(e)) from None
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+        result = preview.describe(plan)
+        path, source = self.launcher.engine_of(plan.image)
+        result["engine"], result["engine_source"] = path or ENGINE_BINARY, source            # config.yaml (engine_paths), registered by the node, or the node's own default
+        try:
+            self.launcher.check_images([plan])
+            result["image_available"], result["image_note"] = True, None
+        except ImageUnavailable as e:
+            result["image_available"], result["image_note"] = False, str(e)
+        return result
+
+    @action(Level.READ)
+    def profile_list(self) -> list[dict]:
+        """The profiles (sets of presets loaded together): steps, and `loaded: true` when every step's container is running on its GPU."""
+        running = {c.name: c for c in self.launcher.containers(running_only=True)}
+        out = []
+        for p in self.profiles.values():
+            loaded = bool(p.steps)
+            for step in p.steps:
+                c = running.get(self.launcher.name_of(step.preset))
+                cards = set(cards_for(step.gpu, list(self.config.gpus)))
+                if c is None or set(c.gpus) != cards:
+                    loaded = False
+            out.append({"id": p.id, "description": p.description, "loaded": loaded,
+                        "steps": [{"preset": s.preset, "gpu": s.gpu, **({"context": s.context} if s.context else {})} for s in p.steps]})
+        return out
+
+    @action(Level.READ)
+    def audit_tail(self, count: int = 50) -> list[dict]:
+        """The last calls received by this node (any door), newest last."""
+        return self.audit.tail(count)
+
+    @action(Level.READ)
+    def recipe_list(self) -> list[dict]:
+        """The built-in recipes (optional machine set-up): id, description, parameters and whether this node has recipes on (`enabled`)."""
+        return self.recipes.catalog()
+
+    @action(Level.READ)
+    def recipe_plan(self, recipe: str, params: dict | None = None) -> dict:
+        """Plan a recipe without changing anything: the exact commands, what is already done, what is missing, what would change, whether it can be undone,
+        a `plan_id` and a hash, valid for 10 minutes. Needs `recipes_enabled` on the node. Show the plan to the human; `recipe_apply` runs exactly it."""
+        try:
+            return self.recipes.plan(recipe, params)
+        except RecipeError as e:
+            raise self._recipe_error(e) from None
+
+    # ── level 1: preset-level operations (only in 'operational' mode) ───────────────────────────
+    @action(Level.PRESET)
+    def image_engine_register(self, image: str, path: str | None = None) -> dict:
+        """Find llama-server inside a Docker image, check that it is there, and remember it (the file engines.json next to config.yaml) so presets that use
+        this image run the right binary; no hand-written `engine_paths` needed. Without `path` it looks where the known llama.cpp images keep it
+        (the node's own default, /app/llama-server, /app/build/bin/llama-server, /usr/local/bin/llama-server); with `path` it checks that exact file.
+        It starts the image for an instant with its entrypoint replaced by `test -x`, with no network, no GPU and no model, and never downloads anything.
+        Only an image that a preset uses (or recipe_images lists) is accepted, the image must already be on this machine, and the file name must say `server`.
+        `engine_paths` in config.yaml wins and is refused here. Takes effect at the next load; running models are not touched."""
+        if self._win:
+            raise ActionFailed("images and engines are not available on Windows yet")
+        known = {i for p in self.presets.values() for i in engines_mod.images_of(p)} | set(self.config.recipe_images)
+        if image not in known | set(self.launcher.engines.all()):
+            raise PermissionDenied(f"image '{image}' is not one the owner listed: it is used by no preset and is not in recipe_images; "
+                                   f"add a preset that uses it first (images: {', '.join(sorted(known)) or 'none'})")
+        if image in self.config.engine_paths:
+            raise ActionFailed(f"engine_paths in config.yaml already says where '{image}' keeps its engine ({self.config.engine_paths[image]}); that wins, edit it there")
+        if path is not None and not (engine_path_ok(path) and engines_mod.looks_like_a_server(path)):
+            raise BadArguments("path must be the absolute path of the engine inside the image, plain characters and no '..', "
+                               "with a file name that says server, for example /app/llama-server")
+        problem = self.launcher.image_problem(image)
+        if problem:
+            raise ActionFailed(problem + ". Nothing was changed.")
+        candidates = (path,) if path else (ENGINE_BINARY, *engines_mod.KNOWN_ENGINE_PATHS)
+        found, why = engines_mod.detect(self.executor, image, candidates)
+        if why:
+            raise ActionFailed(f"could not look inside '{image}': {why}. Nothing was changed.")
+        if found is None:
+            raise ActionFailed(f"no engine at {path} inside '{image}'" if path else
+                               f"no llama-server found in '{image}' (looked in: {', '.join(candidates)}); give its path as `path`. Nothing was changed.")
+        if found == ENGINE_BINARY:
+            self.launcher.engines.remove(image)           # the default needs no entry, and an old entry for it would only confuse
+            return {"image": image, "engine": found, "source": "default", "registered": False, "checked": True,
+                    "note": "this is where the node's own images keep the server: it is the default, so nothing needs registering"}
+        before = self.launcher.engines.set(image, found)
+        return {"image": image, "engine": found, "source": "registered", "registered": True, "checked": True, "previous": before,
+                "note": "the next load of a preset that uses this image runs it; running models are not touched. Undo: image_engine_forget"}
+
+    @action(Level.PRESET)
+    def image_engine_forget(self, image: str) -> dict:
+        """Remove what `image_engine_register` remembered for an image; its presets go back to the node's default engine path.
+        An `engine_paths` entry in config.yaml is not touched (the owner removes that by hand)."""
+        if not self.launcher.engines.remove(image):
+            raise ActionFailed(f"nothing is registered for '{image}'" + (" (engine_paths in config.yaml has it: edit that file)" if image in self.config.engine_paths else ""))
+        return {"image": image, "forgotten": True, "note": "the next load uses the default engine path unless engine_paths in config.yaml says otherwise"}
+
+    @action(Level.PRESET)
+    def hardware_update(self) -> dict:
+        """Look for the GPUs again and write them into config.yaml: the block between the `# BEGIN hardware` and `# END hardware` lines (the rest of the file is kept,
+        a backup is made). A card a preset uses keeps its number; a configured card not found here is kept and reported. Nothing restarts: the node reads
+        config.yaml at start, so the change applies after a restart."""
+        if self._win:
+            raise ActionFailed("the hardware is not read on Windows yet")
+        if self.config.config_file is None:
+            raise ActionFailed("this node does not know its config file, so it cannot write the hardware into it")
+        found = gpudetect.detect(Path(self._inventory_roots.get("sys", "/sys")), Path(self._inventory_roots.get("dev", "/dev")))
+        try:
+            result = hwconfig.write(self.config.config_file, found)
+        except ConfigError as e:
+            raise ActionFailed(str(e)) from None
+        return {"changed": result.changed, "added": result.added, "kept": result.kept, "missing": result.missing, "notes": result.notes,
+                "backup": str(result.backup) if result.backup else None,
+                "note": ("Hardware updated in config.yaml. Restart the node for the change to apply, then reload this page." if result.changed
+                         else "Hardware is already up to date: nothing changed.")}
+
+    @action(Level.PRESET)
+    def network_checks_set(self, network_lan: bool | None = None, network_internet: bool | None = None) -> dict:
+        """Switch the local-network check and the internet check on or off, the same switches as the page's Network card.
+        A check that is off stops measuring until it is switched on again. Give at least one of them, true or false."""
+        changes = {k: v for k, v in (("network_lan", network_lan), ("network_internet", network_internet)) if v is not None}
+        if not changes:
+            raise BadArguments("give network_lan and/or network_internet, true or false")
+        try:
+            checks = self.prefs.set(changes)
+        except ValueError as e:
+            raise BadArguments(str(e)) from None
+        self.network.poke()
+        return {"checks": checks}
+
+    @action(Level.PRESET)
+    def shell_off(self) -> dict:
+        """Turn shell access off at once: its lines go out of config.yaml (so it stays off after a restart) and shell_run is refused from now on.
+        Only removes power, so the page and an AI may both do it."""
+        if self.config.config_file is None:
+            raise ActionFailed("this node does not know its config file, so shell access cannot be written into it")
+        try:
+            shellaccess.disable(self.config.config_file)
+        except shellaccess.ShellAccessError as e:
+            raise ActionFailed(str(e)) from None
+        self.config = dataclasses.replace(self.config, shell_access=False, shell_risk_accepted="", shell_until=None)
+        return {"shell": shellaccess.describe(self.config), "note": "Shell access is off: shell_run is refused from now on."}
+
+    @action(Level.PRESET)
+    def shell_on(self, word: str, until: str = "") -> dict:
+        """Turn shell access on, from the node's page only: the owner, at a trusted browser, types ACCETTO after reading the risks, the same as `ainode shell --enable`
+        at a terminal, and may give an end time ('90m', '4h', '2d', or a date and time). An AI cannot turn it on (MCP and REST are refused); it takes effect at once, no restart."""
+        if getattr(self._local, "source", None) != "ui":
+            raise PermissionDenied("shell access is turned on from the node's page only, by a trusted browser: an AI cannot turn it on")
+        if word != shellaccess.ACCEPT_WORD:
+            raise BadArguments(f"type {shellaccess.ACCEPT_WORD} exactly to accept the risks")
+        if self.config.config_file is None:
+            raise ActionFailed("this node does not know its config file, so shell access cannot be written into it")
+        if self.config.token_sha256 is None:
+            raise ActionFailed("shell access needs a token: run `ainode token --write` first (shell access is refused without one)")
+        try:
+            end = shellaccess.parse_until(until).replace(microsecond=0) if until else None
+        except shellaccess.ShellAccessError as e:
+            raise BadArguments(str(e)) from None
+        try:
+            accepted = shellaccess.enable(self.config.config_file, "page", end)
+        except shellaccess.ShellAccessError as e:
+            raise ActionFailed(str(e)) from None
+        self.config = dataclasses.replace(self.config, shell_access=True, shell_risk_accepted=accepted, shell_until=end)
+        return {"shell": shellaccess.describe(self.config),
+                "note": "Shell access is on: shell_run works now" + (f", until {end.isoformat()}" if end else ", with no end time") + "."}
+
+    @action(Level.PRESET)
+    def preset_load_start(self, preset: str, gpu: str, context: int | None = None) -> dict:
+        """Load a model preset on a GPU ('0', '1', ... or 'both'). Containers that occupy those GPUs are removed first.
+        Returns a job_id at once; follow it with job_result (a model can take up to a few minutes to answer /health).
+        `context` is optional and must stay within the preset's limit."""
+        try:
+            plan = self.launcher.plan(preset, gpu, context)
+            self.launcher.check_images([plan])          # refused at once: nothing is freed for an image that is not there
+        except BadRequest as e:
+            raise BadArguments(str(e)) from None
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+        if self.launcher._lock.locked():
+            raise BusyError("another load or stop is in progress")
+        job = self.jobs.start("preset_load_start", lambda progress: self.launcher.load(plan, progress),
+                              on_finish=lambda j: self.audit.record(source="job", action=f"preset_load_start.{j.id}", args={"preset": preset, "gpu": gpu},
+                                                                    ok=j.error is None, error=j.error), start_now=False)
+        self._after_audit(job.launch)
+        return {"job_id": job.id, "state": "started"}
+
+    @action(Level.PRESET)
+    def node_benchmark_start(self, preset: str, prompt_tokens: int = 512, generate_tokens: int = 128, repeats: int = 2) -> dict:
+        """Speed test of a model that is ALREADY loaded: sends `repeats` real requests (a prompt of about `prompt_tokens` tokens, then `generate_tokens` written) and measures
+        prefill (reading the prompt) and generation (writing), in tokens per second, as the model server itself reports them. Returns a job_id at once; follow it with job_result.
+        The model must be idle (a busy one would be measured while it serves someone else), the prompt and the answer must fit in the context it was loaded with, and only one test
+        runs at a time. The result is also written to benchmarks.jsonl: `benchmark_results` compares presets. It uses the GPU for as long as it runs."""
+        container = next((c for c in self.launcher.containers(running_only=True) if c.preset == preset and c.port is not None), None)
+        if container is None:
+            raise ActionFailed(f"preset {preset!r} is not loaded: load it first (preset_load_start)")
+        host = self._probe_host()
+        slots = self._http_get(host, container.port, "/slots")
+        info = inference.parse_slots(slots[1]) if slots and slots[0] == 200 else None
+        context = info["context"] if info else None
+        try:
+            benchmark_mod.check_arguments(prompt_tokens, generate_tokens, repeats, context)
+        except benchmark_mod.BenchmarkError as e:
+            raise BadArguments(str(e)) from None
+        if info and info["busy"]:
+            raise BusyError(f"{preset} is working on a request right now: wait until it is idle")
+        if not self._bench_lock.acquire(blocking=False):
+            raise BusyError("another speed test is running")
+
+        def work(progress):
+            try:
+                stats_path = self._stats_file(container.name)
+                before = self._stats_read(container.name, stats_path)
+                measured = benchmark_mod.run(self._http_post, host, container.port, prompt_tokens, generate_tokens, repeats, progress)
+                if stats_path:
+                    time.sleep(benchmark_mod.SETTLE)
+                    cache = benchmark_mod.cache_rate(before, self._stats_read(container.name, stats_path))
+                    if cache:
+                        measured["moe_cache"] = cache
+            except benchmark_mod.BenchmarkError as e:
+                raise ActionFailed(str(e)) from None
+            finally:
+                self._bench_lock.release()
+            return self.benchmarks.add({"preset": preset, "gpus": list(container.gpus), "context": context, "requested_prompt_tokens": prompt_tokens,
+                                        "requested_generate_tokens": generate_tokens, "repeats": repeats, **measured})
+        try:
+            job = self.jobs.start("node_benchmark_start", work, on_finish=lambda j: self.audit.record(source="job", action=f"node_benchmark_start.{j.id}", args={"preset": preset},
+                                                                                                          ok=j.error is None, error=j.error), start_now=False)
+        except BaseException:
+            self._bench_lock.release()
+            raise
+        self._after_audit(job.launch)
+        return {"job_id": job.id, "state": "started"}
+
+    def _stats_file(self, container: str) -> str | None:
+        """The file an engine writes its expert-cache counters to (the container's LLAMA_MOE_STATS_FILE, set by the preset), None when the container has none."""
+        r = self.executor.run(["docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container], timeout=10.0)
+        if not r.ok:
+            return None
+        for line in r.stdout.splitlines():
+            name, _, value = line.partition("=")
+            if name == benchmark_mod.STATS_ENV and value.startswith("/") and "\x00" not in value:
+                return value
+        return None
+
+    def _stats_read(self, container: str, path: str | None) -> tuple[int, int] | None:
+        if not path:
+            return None
+        r = self.executor.run(["docker", "exec", container, "tail", "-n", "1", "--", path], timeout=10.0)
+        return benchmark_mod.parse_stats(r.stdout) if r.ok else None
+
+    @action(Level.READ)
+    def benchmark_results(self, preset: str | None = None, limit: int = 20) -> dict:
+        """The speed tests made on this node (newest last, at most `limit`, optionally only one `preset`) and `table`: the newest result for each preset / GPUs / prompt size,
+        sorted by prompt size and then by generation speed, so that two presets can be compared at a glance. Kept in benchmarks.jsonl; reads only."""
+        rows = self.benchmarks.read()
+        if preset:
+            rows = [r for r in rows if r.get("preset") == preset]
+        limit = max(1, min(int(limit), 200))
+        return {"results": rows[-limit:], "table": benchmark_mod.table(rows)}
+
+    @action(Level.PRESET)
+    def preset_stop(self, preset: str) -> dict:
+        """Stop and remove the container of a preset."""
+        try:
+            return self.launcher.stop(preset)
+        except BadRequest as e:
+            raise BadArguments(str(e)) from None
+        except Busy as e:
+            raise BusyError(str(e)) from None
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+
+    @action(Level.PRESET)
+    def profile_load_start(self, profile: str) -> dict:
+        """Load every step of a profile, one after the other (each step frees its own GPU first). Returns a job_id at once; follow it with
+        job_result: the phase reads `step 2/2: lfm on gpu 1`. If a step fails, the containers this job started are removed again and the
+        result lists each step as ok, failed, rolled_back or not_run."""
+        p = self._profile(profile)
+        try:
+            plans = [self.launcher.plan(s.preset, s.gpu, s.context) for s in p.steps]
+            self.launcher.check_images(plans)           # every step's image, before the first step starts
+        except BadRequest as e:
+            raise BadArguments(str(e)) from None
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+        if self.launcher._lock.locked():
+            raise BusyError("another load or stop is in progress")
+
+        def work(progress):
+            def on_step(i, plan, status, error):
+                self.audit.record(source="job", action=f"profile_load_start.{progress.job_id}.step{i}",
+                                  args={"profile": profile, "preset": plan.preset_id, "gpu": plan.gpu, "status": status},
+                                  ok=status == "ok", error=error)
+            try:
+                steps = self.launcher.load_many(plans, progress, on_step)
+            except ProfileLoadFailed as e:
+                raise JobFailed(str(e), {"profile": profile, "ready": False, "steps": e.steps}) from None
+            except LaunchError as e:
+                raise JobFailed(str(e)) from None
+            return {"profile": profile, "ready": True, "steps": steps}
+
+        job = self.jobs.start("profile_load_start", work,
+                              on_finish=lambda j: self.audit.record(source="job", action=f"profile_load_start.{j.id}", args={"profile": profile},
+                                                                    ok=j.error is None, error=j.error), start_now=False)
+        self._after_audit(job.launch)
+        return {"job_id": job.id, "state": "started"}
+
+    @action(Level.PRESET)
+    def profile_stop(self, profile: str) -> dict:
+        """Stop and remove the containers of a profile's steps (only those that exist)."""
+        p = self._profile(profile)
+        try:
+            return {"profile": profile, **self.launcher.stop_names([self.launcher.name_of(s.preset) for s in p.steps])}
+        except Busy as e:
+            raise BusyError(str(e)) from None
+
+    @action(Level.PRESET)
+    def profile_save(self, id: str, steps: list[dict], description: str = "") -> dict:
+        """Create a profile, or replace one with the same id: `steps` is a list of {preset, gpu, context?}. It is checked like the files read at start
+        (known presets, GPUs, images, ports, no shared GPU) and written as `<id>.yaml` in the profiles folder; a replaced file is MOVED into `_to_delete` there,
+        never deleted. A profile whose models are running is refused: stop it first."""
+        try:
+            profile = Profile.model_validate({"id": id, "description": description, "steps": steps})
+        except ValidationError as e:
+            raise BadArguments("; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors())) from None
+        problems = check_profile(profile, self.presets, sorted(self.config.gpus, key=int), self.config)
+        if problems:
+            raise BadArguments("the profile is not valid: " + "; ".join(problems))
+        old = self.profiles.get(profile.id)
+        if old is not None:
+            self._refuse_if_running(old, "replaced")
+        directory = self.config.profiles_dir
+        if old is None and (directory / f"{profile.id}.yaml").exists():
+            raise BadArguments(f"{profile.id}.yaml exists in the profiles folder but is not a valid profile of this node: set it aside by hand")
+        try:
+            before = set_aside(directory, profile.id) if old is not None else None
+            write_profile(directory, profile)
+        except (OSError, ProfileError) as e:
+            raise ActionFailed(f"cannot write the profile: {e}") from None
+        self.profiles[profile.id] = profile
+        return {"profile": profile.id, "created": old is None, "file": f"{profile.id}.yaml", "previous": before.name if before else None}
+
+    @action(Level.PRESET)
+    def profile_trash(self, profile: str) -> dict:
+        """Take a profile away: its file is MOVED into `_to_delete` in the profiles folder (the owner deletes it by hand); the models are not touched.
+        A profile whose models are running is refused: stop it first."""
+        p = self._profile(profile)
+        self._refuse_if_running(p, "removed")
+        try:
+            moved = set_aside(self.config.profiles_dir, p.id)
+        except OSError as e:
+            raise ActionFailed(f"cannot move the profile file: {e}") from None
+        self.profiles.pop(p.id, None)
+        return {"profile": p.id, "moved_to": moved.name if moved else None}
+
+    def _refuse_if_running(self, p: Profile, what: str) -> None:
+        running = {c.name for c in self.launcher.containers(running_only=True)}
+        if any(self.launcher.name_of(s.preset) in running for s in p.steps):
+            raise BadArguments(f"profile {p.id} has models running: stop it first, it cannot be {what} now")
+
+    @action(Level.PRESET)
+    def node_wake(self, peer: str) -> dict:
+        """Send a Wake-on-LAN magic packet (UDP broadcast, port 9) to a configured peer. Only peers in the node's configuration can be woken.
+        The node must be on the SAME LAN as the peer; a node cannot wake itself, and the packet works only if the peer's network card and
+        BIOS/UEFI allow it. No shell is used."""
+        target = self.config.peer(peer)
+        if target is None:
+            raise BadArguments(f"unknown peer '{peer}' (configured: {', '.join(p.name for p in self.config.peers) or 'none'})")
+        if not self.config.is_private(target.broadcast):                          # also checked when the config loads: never aim at a public address
+            raise ActionFailed(f"the broadcast address of '{peer}' is not a private address, nothing was sent")
+        try:
+            sent = self._wol_sender(target.mac, str(target.broadcast), WOL_PORT)
+        except OSError as e:
+            raise ActionFailed(f"could not send the packet: {e.strerror or e}") from None
+        return {"sent": True, "peer": target.name, "mac": target.mac, "broadcast": str(target.broadcast), "port": WOL_PORT, "bytes": sent,
+                "note": "A magic packet was sent. The machine wakes only if its network card and BIOS/UEFI allow wake-on-LAN and it is on this node's LAN; "
+                        "check with a ping a minute later."}
+
+    @action(Level.SHELL)
+    def shell_run(self, command: str, timeout_seconds: int = 60) -> dict:
+        """Level 3, the free shell: run one command line as the user the node runs as (bash -c on Linux, PowerShell on Windows) and wait for it (default 60 s, at most 600; start
+        anything longer in the background and look at its output later). Works only when the owner turned shell access on with `ainode shell --enable` (he typed ACCETTO after reading the risks;
+        `node_info.shell` says whether it is on and until when). The whole command is written to the audit log, then a second line with the exit code. Returns exit_code, stdout and stderr
+        (each cut to 20000 characters; `truncated` says so). No terminal: a program that asks a question gets no answer."""
+        if not command.strip() or "\x00" in command or len(command) > 8000:
+            raise BadArguments("command must be a non-empty line of at most 8000 characters")
+        timeout = max(1, min(int(timeout_seconds), 600))
+        argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command] if os.name == "nt" else ["bash", "-c", command]
+        started = time.monotonic()
+        r = self.executor.run(argv, timeout=timeout)
+        seconds = round(time.monotonic() - started, 1)
+        cut = lambda s: (s[:20000], len(s) > 20000)            # noqa: E731
+        out, out_cut = cut(r.stdout)
+        err, err_cut = cut(r.stderr)
+        self._after_audit(lambda: self.audit.record(source="shell", action="shell_run.result", ok=r.returncode == 0,
+                                                    args={"exit_code": r.returncode, "seconds": seconds, "stdout_chars": len(r.stdout), "stderr_chars": len(r.stderr)}))
+        return {"exit_code": r.returncode, "stdout": out, "stderr": err, "truncated": out_cut or err_cut, "seconds": seconds,
+                "timed_out": r.returncode == 124 and "timed out" in r.stderr}
+
+    @action(Level.PRESET)
+    def node_shutdown(self) -> dict:
+        """Stop the node's model containers, then power the machine off in one minute (cancel with node_shutdown_cancel)."""
+        stopped = self.launcher.stop_all()
+        if not self._win and self.config.power == "systemd":
+            return {**self._schedule_poweroff(), "stopped": stopped}
+        result = self._run(winsys.SHUTDOWN_COMMAND if self._win else ["sudo", "-n", SHUTDOWN_BIN, "-h", "+1", SHUTDOWN_MESSAGE])
+        return {**result, "stopped": stopped}
+
+    def _schedule_poweroff(self) -> dict:
+        """`power: systemd`: the same one minute, counted by this process, with no sudo. `systemctl poweroff` runs only if no cancel came first."""
+        pending = {"cancelled": False, "started": False}
+        with self._power_lock:
+            self._power_pending = pending
+
+        def go():
+            with self._power_lock:
+                if pending["cancelled"]:
+                    return
+                pending["started"] = True
+            r = self.executor.run(POWEROFF_COMMAND_SYSTEMD)
+            self.audit.record(source="job", action="node_shutdown.run", args={}, ok=r.ok, error=None if r.ok else (r.stderr.strip() or f"exit code {r.returncode}"))
+        self._after_audit(lambda: self._run_later(SHUTDOWN_DELAY_SECONDS, go))
+        return {"powering_off_in_seconds": SHUTDOWN_DELAY_SECONDS, "power": "systemd"}
+
+    @action(Level.PRESET)
+    def node_suspend(self) -> dict:
+        """Stop the node's model containers, then put the machine to sleep (suspend) a few seconds later, after this answer has been sent.
+        It wakes with a Wake-on-LAN magic packet from another machine on the LAN (`node_identity.wake_paths` says which wired interfaces can do that; a wifi MAC is never one).
+        There is no cancel. If `can_be_woken` is false, only a person at the machine can wake it.
+        Off unless the owner sets `suspend_enabled: true`: some boards never resume from sleep and need a power cut."""
+        if not self.config.suspend_enabled:
+            raise PermissionDenied("suspend is off on this node (suspend_enabled in its config): some machines do not resume from sleep and need a power cut. "
+                                   "Use node_shutdown and node_wake instead, or ask the owner to enable it after testing sleep and wake by hand")
+        stopped = self.launcher.stop_all()
+        paths = self._win.identity()["wake_paths"] if self._win else identity.collect(self.executor, Path(self._inventory_roots.get("sys", "/sys")))["wake_paths"]
+
+        def go():
+            r = self.executor.run(winsys.SUSPEND_COMMAND if self._win else (SUSPEND_COMMAND_SYSTEMD if self.config.power == "systemd" else SUSPEND_COMMAND))
+            self.audit.record(source="job", action="node_suspend.run", args={}, ok=r.ok, error=None if r.ok else (r.stderr.strip() or f"exit code {r.returncode}"))
+        self._after_audit(lambda: self._run_later(SUSPEND_DELAY_SECONDS, go))
+        enabled = [p for p in paths if p["wake_on_lan_enabled"]]
+        return {"suspending_in_seconds": SUSPEND_DELAY_SECONDS, "stopped": stopped, "can_be_woken": bool(enabled), "wake_paths": paths,
+                **({} if enabled else {"warning": "no wired interface has wake-on-LAN enabled: after this nothing but a person at the machine may wake it "
+                                                  + ("(Device Manager > the adapter > Power Management > Wake on Magic Packet, and wake-on-LAN in the BIOS/UEFI)" if self._win else
+                                                   "(see the wol_enable recipe and `ethtool <if>` as root)")})}
+
+    @action(Level.PRESET)
+    def node_shutdown_cancel(self) -> dict:
+        """Cancel a pending shutdown."""
+        if not self._win and self.config.power == "systemd":
+            with self._power_lock:
+                pending = self._power_pending
+                if pending is None or pending["started"] or pending["cancelled"]:
+                    return {"cancelled": False, "reason": "no shutdown is pending on this node"}
+                pending["cancelled"] = True
+            return {"cancelled": True}
+        return self._run(winsys.SHUTDOWN_CANCEL_COMMAND if self._win else ["sudo", "-n", SHUTDOWN_BIN, "-c"])
+
+    @action(Level.RECIPE)
+    def recipe_apply(self, plan_id: str) -> dict:
+        """Run exactly the plan that `recipe_plan` returned and the human approved (level 2: needs operational mode and `recipes_enabled`). Returns a job_id at once;
+        follow it with job_result: one result per step. It refuses an unknown, expired or changed plan, stops at the first failed step, never retries, and audits every step."""
+        try:
+            plan = self.recipes.take(plan_id)
+        except RecipeError as e:
+            raise self._recipe_error(e) from None
+
+        def work(progress):
+            try:
+                return self.recipes.run(plan, progress, progress.job_id)
+            except RecipeFailed as e:
+                raise JobFailed(str(e), e.result) from None
+            except RecipeError as e:
+                raise JobFailed(str(e)) from None
+
+        job = self.jobs.start("recipe_apply", work,
+                              on_finish=lambda j: self.audit.record(source="job", action=f"recipe_apply.{j.id}", args={"recipe": plan.recipe, "plan_id": plan.plan_id},
+                                                                    ok=j.error is None, error=j.error), start_now=False)
+        self._after_audit(job.launch)
+        return {"job_id": job.id, "state": "started", "recipe": plan.recipe}
+
+    @staticmethod
+    def _recipe_error(e: RecipeError) -> ActionError:
+        return {"unknown": UnknownJobError, "refused": PermissionDenied, "busy": BusyError}.get(e.kind, BadArguments)(str(e))
+
+    def _profile(self, profile_id: str) -> Profile:
+        p = self.profiles.get(profile_id)
+        if p is None:
+            raise BadArguments(f"unknown profile '{profile_id}' (available: {', '.join(sorted(self.profiles)) or 'none'})")
+        return p
+
+    def _run(self, argv: list[str]) -> dict:
+        r = self.executor.run(argv)
+        if not r.ok:
+            raise ActionFailed(r.stderr.strip() or f"command failed with exit code {r.returncode}")
+        return {"done": True, "output": (r.stdout or r.stderr).strip()}
+
+    def _text(self, argv: list[str]) -> str:
+        r = self.executor.run(argv)
+        return r.stdout.strip() if r.ok else f"{argv[0]} is not available"
+
+    def _json_lines(self, argv: list[str], keys: tuple[str, ...]) -> list[dict]:
+        r = self.executor.run(argv)
+        rows = []
+        for line in r.stdout.splitlines() if r.ok else []:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            rows.append({k: row.get(k) for k in keys})
+        return rows

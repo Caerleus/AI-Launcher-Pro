@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-launcher-pro"
+version = "0.2.0"
+description = "Turns a host machine into a controllable AI node (MCP + REST + web control room)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "mcp>=1.25,<2",
+    "pyyaml>=6.0",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27"]
+
+[project.scripts]
+ainode = "ainode.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ainode = ["web/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

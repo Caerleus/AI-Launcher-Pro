@@ -1,0 +1,20 @@
+# A preset that runs on any backend: one image for each. Copy to presets/ and edit paths, images and port.
+# (Use `image: name:tag` instead of `images:` when one image serves every backend.)
+id: example-multi-backend
+description: Example preset with one image per GPU backend
+file: example-model-Q4_K_M.gguf
+folders: [/srv/models]
+images:
+  rocm: llama-cpp-rocm63:v2       # gpus of backend rocm
+  cuda: llama-cpp-cuda:v1         # gpus of backend nvidia (the key is cuda)
+  vulkan: llama-cpp-vulkan:v1
+  intel: llama-cpp-vulkan:v1
+port: 8085
+context: 32768
+gpus:
+  "0": {}
+  "1": {}
+args: ["--temp", "0.7"]
+# Optional extras for ONE backend, still only from this file (env names: capital letters, digits, _):
+# backends:
+#   nvidia: {args: ["--no-mmap"], env: {CUDA_VISIBLE_DEVICES: "0"}}

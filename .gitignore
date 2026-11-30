@@ -1,0 +1,23 @@
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+# local node state: never committed
+config.yaml
+audit.jsonl
+history.jsonl
+benchmarks.jsonl
+model_hashes.json
+engines.json
+token.txt
+share_token.txt
+devices.json
+*.token
+dist/
+# the node's live preset and profile files are the user's own; the examples live in examples/ and are copied by hand
+presets/*.yaml
+profiles/*.yaml
+.ainode-installer
+# ssh keys and known_hosts files the node uses for model_copy_ssh (ssh_sources) live in the node's folder and never in git
+*.key
+*.known
