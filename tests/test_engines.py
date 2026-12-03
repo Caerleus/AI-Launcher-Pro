@@ -270,7 +270,7 @@ def test_image_engines_lists_every_image_with_who_decided(make_service, tmp_path
     svc.launcher.engines.set(PUBLIC, "/app/llama-server")
     rows = {r["image"]: r for r in svc.dispatch("image_engines", {}, "test")}
     assert rows[PUBLIC] == {"image": PUBLIC, "engine": "/app/llama-server", "source": "registered", "used_by": ["pub"], "present": True, "listed": True,
-                            "scanned": False, "backend": None, "targets": None, "version": None}
+                            "scanned": False, "backend": None, "targets": None, "version": None, "mtp": None}
     assert rows[FULL]["source"] == "config" and rows[FULL]["present"] is False and rows[FULL]["used_by"] == ["full"]
     own = next(r for r in rows.values() if "example-model" in r["used_by"])
     assert own["source"] == "default" and own["engine"] == ENGINE_BINARY
@@ -336,10 +336,11 @@ def docker_scanning(engines, scan_out=SCAN_OUT, scan_fail=None):
 
 
 def test_parse_caps_reads_version_backend_and_targets():
-    assert parse_caps(SCAN_OUT) == {"version": "version: 5123 (abc1234)", "backend": "rocm", "targets": ["gfx906"]}
-    assert parse_caps("TARGET=sm_86\nBACKEND=cuda") == {"version": None, "backend": "cuda", "targets": ["sm_86"]}
+    assert parse_caps(SCAN_OUT) == {"version": "version: 5123 (abc1234)", "backend": "rocm", "targets": ["gfx906"], "mtp": None, "scan": 2}
+    assert parse_caps("TARGET=sm_86\nBACKEND=cuda") == {"version": None, "backend": "cuda", "targets": ["sm_86"], "mtp": None, "scan": 2}
     assert parse_caps("TARGET=gfx1030")["backend"] == "rocm"                       # a gfx target means rocm even when no library says so
-    assert parse_caps("") == {"version": None, "backend": "cpu", "targets": []}
+    assert parse_caps("") == {"version": None, "backend": "cpu", "targets": [], "mtp": None, "scan": 2}
+    assert parse_caps("MTP=yes")["mtp"] is True and parse_caps("MTP=no")["mtp"] is False and parse_caps("MTP=maybe")["mtp"] is None   # the engine's own help decides; anything else is unknown
     assert parse_caps("TARGET=rm -rf\nBACKEND=evil")["targets"] == []              # only what looks like a GPU family or a known backend is kept
 
 
@@ -376,7 +377,7 @@ def test_register_stores_what_the_image_can_run_and_the_list_shows_it(make_servi
     ex.images = {PUBLIC}
     svc = make_service(ex)
     out = register(svc, PUBLIC)
-    assert out["caps"] == {"version": "version: 5123 (abc1234)", "backend": "rocm", "targets": ["gfx906"]} and out["caps_note"] is None
+    assert out["caps"] == {"version": "version: 5123 (abc1234)", "backend": "rocm", "targets": ["gfx906"], "mtp": None, "scan": 2} and out["caps_note"] is None
     row = next(r for r in svc.dispatch("image_engines", {}, "test") if r["image"] == PUBLIC)
     assert row["scanned"] and row["backend"] == "rocm" and row["targets"] == ["gfx906"] and row["version"].startswith("version: 5123")
 

@@ -650,10 +650,12 @@ class NodeService:
             raise BadArguments(str(e)) from None
         engine, _ = self.launcher.engine_of(image)
         caps = self.caps.get(image, local[image])
-        if caps is None:                                                   # never looked into: once, now
-            caps, why = engines_mod.scan(self.executor, image, engine or ENGINE_BINARY)
+        if caps is None or caps.get("scan") != engines_mod.SCAN_LEVEL:     # never looked into, or by an older scan that did not check MTP: once, now
+            old, (caps, why) = caps, engines_mod.scan(self.executor, image, engine or ENGINE_BINARY)
             if caps:
                 self.caps.set(image, local[image], engine or ENGINE_BINARY, caps)
+            elif old is not None:
+                caps = old                                                 # the new look failed: keep what the old one found
             else:
                 warnings.append(f"could not look inside '{image}' to see what it can run ({why}): the GPU family was not checked")
         families = {k: v["family"] for k, v in gpuarch.cards(self.config.gpus, self._sys).items() if k in cards}
@@ -677,10 +679,14 @@ class NodeService:
         failed_before = self.caps.file_failures(image, local[image]).get(file_key)
         if failed_before:
             errors.append(f"this file did not load with '{image}' last time ({failed_before}): another engine is needed, trying again changes nothing")
+        elif row.get("mtp_layers") and caps and caps.get("mtp") is False:
+            errors.append(f"this file has an MTP head and the engine in '{image}' has no MTP support (--spec-type draft-mtp is not among its options): it stops with 'missing tensor'; use an engine built with MTP")
         elif row.get("mtp_layers") and not mtp:
             warnings.append(f"this file carries an MTP head ({row['mtp_layers']} extra layer): tick MTP to use it; an engine built without MTP support stops with 'missing tensor'")
         elif row.get("mtp_layers"):
             warnings.append("MTP is on: only an engine built with MTP support (--spec-type draft-mtp) can read this file; any other stops with 'missing tensor'")
+        if mtp and caps and caps.get("mtp") is False and not row.get("mtp_layers"):
+            errors.append(f"the engine in '{image}' has no MTP support (--spec-type draft-mtp is not among its options)")
         if mtp and not row.get("mtp_layers"):
             errors.append("MTP was asked for but this file has no MTP head")
         total = [v["vram_bytes"] for k, v in gpuarch.cards(self.config.gpus, self._sys).items() if k in cards]
@@ -751,7 +757,7 @@ class NodeService:
             if not self._adhoc_image_allowed(image):
                 continue
             caps = self.caps.get(image, local[image])
-            row = {"image": image, "scanned": bool(caps), "backend": caps and caps["backend"], "targets": caps and caps["targets"], "usable": None, "why": None, "also": []}
+            row = {"image": image, "scanned": bool(caps), "backend": caps and caps["backend"], "targets": caps and caps["targets"], "mtp": caps and caps.get("mtp"), "usable": None, "why": None, "also": []}
             if caps and picked:
                 wanted = {"nvidia": "cuda"}.get(backend, backend)
                 if caps["backend"] != wanted:
@@ -882,7 +888,7 @@ class NodeService:
             caps = self.caps.get(image, local.get(image)) or {}
             row = {"image": image, "engine": path or ENGINE_BINARY, "source": source, "used_by": sorted(used[image]),
                    "present": (image in local or self.launcher.image_problem(image) is None) if not self._win else None, "listed": image in listed,
-                   "scanned": bool(caps), "backend": caps.get("backend"), "targets": caps.get("targets"), "version": caps.get("version")}
+                   "scanned": bool(caps), "backend": caps.get("backend"), "targets": caps.get("targets"), "version": caps.get("version"), "mtp": caps.get("mtp")}
             if image not in listed and source == "default":
                 row["engine"], row["source"] = None, "unknown"          # an image nobody listed: where its server is, nobody checked yet
             rows.append(row)

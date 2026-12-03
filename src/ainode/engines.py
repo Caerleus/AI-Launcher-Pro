@@ -117,12 +117,14 @@ def images_of(preset) -> list[str]:
 IMAGE_NAME_OK = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 SCAN_TIMEOUT_SECONDS = 120.0
 # One fixed script, run inside the image with its entrypoint replaced by `sh`. The only thing passed to it is the engine's path (`$1`), already validated.
-# It prints lines `VERSION=`, `BACKEND=` and `TARGET=`; the node reads nothing else. Targets are looked for in the engine and in the ggml libraries
+# It prints lines `VERSION=`, `BACKEND=`, `TARGET=` and `MTP=`; the node reads nothing else. Targets are looked for in the engine and in the ggml libraries
 # beside it (a build may link ggml in or keep it in .so files).
 SCAN_SCRIPT = r'''p="$1"; d=$(dirname "$p")
 echo "VERSION=$("$p" --version 2>&1 | grep -m1 -i version | cut -c1-80)"
+h=$("$p" --help 2>&1); case "$h" in *draft-mtp*) echo "MTP=yes";; *--ctx-size*) echo "MTP=no";; esac
 for l in hip cuda vulkan sycl; do ls "$d"/libggml-$l.so* >/dev/null 2>&1 && echo "BACKEND=$l"; done
 for f in "$p" "$d"/libggml-hip.so* "$d"/libggml-cuda.so*; do [ -f "$f" ] && grep -ao -E "gfx[0-9a-f]{3,4}|sm_[0-9]{2,3}" "$f"; done | sort -u | sed "s/^/TARGET=/"'''
+SCAN_LEVEL = 2                                  # what a scan looks at: 1 = version, backend, targets; 2 adds MTP support. An older answer is looked up again.
 BACKEND_NAMES = {"hip": "rocm", "cuda": "cuda", "vulkan": "vulkan", "sycl": "intel"}
 
 
@@ -140,14 +142,16 @@ def local_images(executor: Executor) -> dict[str, str]:
 
 
 def parse_caps(text: str) -> dict:
-    """The lines of SCAN_SCRIPT -> {"version": str|None, "backend": rocm|cuda|vulkan|intel|cpu, "targets": [gfx906, ...]}.
+    """The lines of SCAN_SCRIPT -> {"version": str|None, "backend": rocm|cuda|vulkan|intel|cpu, "targets": [gfx906, ...], "mtp": True|False|None}.
     A `gfx` target means rocm and an `sm_` target means cuda, whatever libraries were found; no library and no target means cpu."""
-    version, backends, targets = None, [], set()
+    version, backends, targets, mtp = None, [], set(), None
     for line in text.splitlines():
         key, _, value = line.strip().partition("=")
         value = value.strip()
         if key == "VERSION" and value:
             version = value
+        elif key == "MTP" and value in ("yes", "no"):
+            mtp = value == "yes"                                       # None = the engine's help could not be read: unknown
         elif key == "BACKEND" and value in BACKEND_NAMES and BACKEND_NAMES[value] not in backends:
             backends.append(BACKEND_NAMES[value])
         elif key == "TARGET" and value[:3] in ("gfx", "sm_"):
@@ -156,7 +160,7 @@ def parse_caps(text: str) -> dict:
         backends.append("rocm")
     if any(t.startswith("sm_") for t in targets) and "cuda" not in backends:
         backends.append("cuda")
-    return {"version": version, "backend": backends[0] if backends else "cpu", "targets": sorted(targets)}
+    return {"version": version, "backend": backends[0] if backends else "cpu", "targets": sorted(targets), "mtp": mtp, "scan": SCAN_LEVEL}
 
 
 def scan(executor: Executor, image: str, engine: str) -> tuple[dict | None, str]:
@@ -188,7 +192,7 @@ class CapsStore:
         entry = self._raw().get(image)
         if not isinstance(entry, dict) or not image_id or entry.get("image_id") != image_id or "backend" not in entry:
             return None                                                  # no entry, a rebuilt image, or only what real loads taught (no scan yet)
-        return {k: entry.get(k) for k in ("engine", "version", "backend", "targets", "scanned_at")}
+        return {k: entry.get(k) for k in ("engine", "version", "backend", "targets", "mtp", "scan", "scanned_at")}
 
     def architectures(self, image: str, image_id: str | None) -> dict[str, str]:
         """{model architecture: "ok" | "unsupported"} as learned from real loads with this image (an engine has no list of the architectures it knows)."""

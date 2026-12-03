@@ -114,3 +114,33 @@ def test_the_adhoc_id_never_ends_in_a_dash_after_cutting_the_name():
     from ainode.presets import adhoc_id
     assert adhoc_id("/mnt/models/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf") == "adhoc-swift-1-5-qwen3-8-27b"
     assert adhoc_id("x.gguf") == "adhoc-x" and adhoc_id("---.gguf") == "adhoc-model"
+
+
+# ── the engine's own help says whether it can read an MTP head ─────────────────────────
+NO_MTP, WITH_MTP = SCAN_ROCM_906 + "MTP=no\n", SCAN_ROCM_1030 + "MTP=yes\n"
+
+
+def test_a_file_with_an_mtp_head_is_refused_with_an_engine_without_mtp_before_any_load(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path, scans={"img906": NO_MTP, "img1030": WITH_MTP})
+    f = mtp_model(tmp_path)
+    bad = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "t")
+    assert not bad["ok"] and any("no MTP support" in e for e in bad["errors"])
+    good = svc.dispatch("model_load_preview", {"file": f, "image": "img1030", "gpus": "0", "mtp": True}, "t")
+    assert good["ok"] and not good["errors"]
+    with pytest.raises(Exception, match="no MTP support"):
+        svc.dispatch("profile_save", {"id": "swift", "steps": [free(f, "img906", "1")]}, "t")
+    svc.dispatch("profile_save", {"id": "swift", "steps": [free(f, "img1030", "0", mtp=True)]}, "t")
+    assert not docker.running
+
+
+def test_an_engine_whose_help_could_not_be_read_is_not_blamed(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)                 # these scans carry no MTP line: unknown
+    r = svc.dispatch("model_load_preview", {"file": mtp_model(tmp_path), "image": "img906", "gpus": "1"}, "t")
+    assert r["ok"] and any("tick MTP" in w for w in r["warnings"])
+
+
+def test_an_engine_looked_at_by_an_older_scan_is_looked_at_again(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path, scans={"img906": NO_MTP, "img1030": WITH_MTP})
+    svc.caps.set("img906", "abc123def456", "/app/llama-server", {"version": "v", "backend": "rocm", "targets": ["gfx906"]})        # no "scan" level: an old answer
+    r = svc.dispatch("model_load_preview", {"file": mtp_model(tmp_path), "image": "img906", "gpus": "1"}, "t")
+    assert any("no MTP support" in e for e in r["errors"]) and svc.caps.get("img906", "abc123def456")["scan"] == 2
