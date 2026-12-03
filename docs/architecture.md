@@ -46,7 +46,7 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 
 | Level | Examples | Rule |
 |---|---|---|
-| 0 read | `node_info`, `node_inventory`, `node_status`, `node_system`, `node_disks`, `node_inference`, `node_history`, `node_pcie`, `node_logs`, `node_network`, `node_gpu`, `node_containers`, `node_images`, `node_ports`, `node_processes`, `preset_list`, `preset_log`, `profile_list`, `node_identity`, `node_peers`, `job_result`, `audit_tail` | always allowed |
+| 0 read | `node_info`, `node_inventory`, `node_status`, `node_system`, `node_disks`, `node_inference`, `node_history`, `node_pcie`, `model_search`, `node_logs`, `node_network`, `node_gpu`, `node_containers`, `node_images`, `node_ports`, `node_processes`, `preset_list`, `preset_log`, `profile_list`, `node_identity`, `node_peers`, `job_result`, `audit_tail` | always allowed |
 | 1 preset | `preset_load_start`, `preset_stop`, `profile_load_start`, `profile_stop`, `profile_save`, `profile_trash`, `node_wake`, `node_shutdown`, `node_shutdown_cancel`, `node_suspend`, `node_benchmark_start` | only in `operational` mode |
 | 2 recipe | `recipe_apply` | `operational` mode AND `recipes_enabled: true` (which needs a token); two-phase plan, see "Recipes" |
 | 3 shell | `shell_run`, a free shell as the node's user | `operational` AND `shell_access: true` (see below) |

@@ -209,6 +209,8 @@
   <dialog id="disksDlg" class="popup" aria-labelledby="disksTitle">
     <div class="row"><h2 id="disksTitle">Models on disk</h2><button id="disksClose" type="button">Close</button></div>
     <div id="modelsDisk"></div>
+    <h2 class="after">Models found (what each file says about itself)</h2>
+    <div id="modelsFound"></div>
   </dialog>
   <dialog id="recDlg" class="popup arrows" aria-labelledby="recTitle">
     <div class="row"><h2 id="recTitle">Recipes</h2><button id="recClose" type="button">Close</button></div>
@@ -346,7 +348,19 @@ function showCpu(status) {
 
 // ── models on disk: the .gguf files in the preset folders, what uses each, and the free space (read-only; reloaded once a minute) ──
 let MD_AT = 0;
-function loadModelsDisk() { MD_AT = Date.now(); return safe("node_models").then(showModelsDisk); }
+function loadModelsDisk() { MD_AT = Date.now(); safe("model_search").then(showModelsFound); return safe("node_models").then(showModelsDisk); }
+// every .gguf in the preset folders and in model_folders, with the architecture, quantisation and context length read from its header
+function showModelsFound(m) {
+  const box = $("modelsFound");
+  if (failed(box, m)) return;
+  const kids = (m.models || []).map(x => {
+    const r = el("div", "row"), facts = x.header_ok ? [x.architecture, x.size_label, x.quant, x.context_length ? "ctx " + x.context_length : null, x.experts ? x.experts + " experts" : null].filter(Boolean).join(" · ") : "not readable: " + x.header_why;
+    r.append(el("span", "label", x.path), el("span", x.header_ok ? "val" : "none", facts + " · " + gib(x.size_bytes) + (x.used_by.length ? " · " + x.used_by.join(", ") : "")));
+    return r;
+  });
+  if (m.truncated) kids.push(el("div", "note", "More files exist than are listed here."));
+  fill(box, ...(kids.length ? kids : [el("div", "none", "No .gguf file found in the preset folders or in model_folders.")]));
+}
 function showModelsDisk(m) {
   const box = $("modelsDisk");
   if (failed(box, m)) return;

@@ -21,7 +21,7 @@ from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
 from .audit import AuditLog
-from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, hwconfig, models as models_mod, shellaccess, storage as storage_mod
+from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
 from .jobs import JobFailed, JobManager, UnknownJob
@@ -102,6 +102,7 @@ class NodeService:
         self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
         self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file)
         self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
+        self.headers = modelsearch.HeaderCache(config.model_headers_file)      # what each .gguf header says, read once per file
         self.caps = engines_mod.CapsStore(config.engine_caps_file)      # what the node found inside each image (version, backend, GPU families)
         self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
         self._last_counters: dict[str, dict] = {}
@@ -595,6 +596,22 @@ class NodeService:
         `_to_delete` (`trash_bytes`) and the free space of its disk. `missing` lists presets whose model file is in none of their folders. Read-only: it changes nothing.
         To free space use the recipe `model_trash` (it moves an unused file into `_to_delete`; the owner deletes that by hand)."""
         return models_mod.scan(self.presets)
+
+    @action(Level.READ)
+    def model_search(self) -> dict:
+        """Look for model files: every `.gguf` in the folders the presets list and in `model_folders` of config.yaml, down to `model_search_depth` levels of sub-folders
+        (never into a link, a hidden folder or `_to_delete`). Each model says what its own header says: `architecture` (for example `gemma4` or `qwen3moe`: an engine must know it, or the load
+        fails), `name`, `size_label`, `quant` (Q4_K_M ...; the quantisation the file name states wins over the header, which can be generic), `context_length` (the most the model was trained for), `layers`, `experts` (a mixture-of-experts model), plus its size, which presets use it
+        (`used_by`) and `in_preset_folder`. `header_ok: false` with `header_why` means the file is not a GGUF or is damaged. A model split in shards is one entry. `truncated` is true when more
+        files exist than the node lists. Read-only: it reads the first part of each file once (the answer is kept in `model_headers_file`) and changes nothing."""
+        used: dict[tuple[str, str], set[str]] = {}
+        for p in self.presets.values():
+            home = next((f for f in p.folders if (Path(f) / p.file).is_file()), None)
+            if home is not None:
+                used.setdefault((home, p.file), set()).add(p.id)
+        roots = [(f, "preset") for f in dict.fromkeys(f for p in self.presets.values() for f in p.folders)]
+        roots += [(f, "config") for f in self.config.model_folders if f not in {r for r, _ in roots}]
+        return modelsearch.search(roots, self.config.model_search_depth, self.headers, used)
 
     # ── the node's own door (not an action: the share token, not the main one, opens it; see server.py) ──
     def share_listing(self) -> list[dict]:

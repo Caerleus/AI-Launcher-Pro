@@ -37,6 +37,9 @@ gpus:
 # engine_paths:              # where llama-server is INSIDE an image, when it is not at the node's own default (/workspace/llama.cpp/build/bin/llama-server)
 #   ghcr.io/ggml-org/llama.cpp:server: /app/llama-server       # the public images keep it in /app (the workdir becomes /app)
 # engines.json is written by the node itself (image_engine_register) next to this file; engine_paths above wins over it. Change the name with: engines_file: engines.json
+# model_folders: [/mnt/models, /home/me/llama]   # more folders for model_search (every .gguf in them is listed with what its header says), besides the folders of the presets
+# model_search_depth: 3      # levels of sub-folders model_search goes down in each folder (0 = only the folder itself)
+# model_headers_file: model_headers.json   # where what the headers say is kept so the next search is instant; empty = memory only
 # engine_scan_unlisted: false  # true lets image_engine_register look inside ANY image on this machine (not only the ones a preset or recipe_images names): the image runs for a moment with no network, no GPU and a read-only file system. What it finds is kept in engine_caps.json (engine_caps_file).
 # cpu_threads: 4             # --threads for models on the cpu (preset gpu: "cpu"); default: physical cores - 1, never more than the cores
 # fan_stop_ok_below_c: 60   # a fan at 0 RPM is normal while its card is cooler than this many degrees (edge temperature); at or above it, or with no temperature to judge by, it is an alarm. 0 = always an alarm.

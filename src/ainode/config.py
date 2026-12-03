@@ -128,7 +128,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "engine_caps_file", "engine_scan_unlisted", "ssh_sources"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "ssh_sources"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -384,6 +384,9 @@ class NodeConfig:
     history_hours: int = 24                      # how far back the readings are kept (1 to 168)
     history_file: Path | None = None             # where they are kept on disk so a restart finds them again (history.jsonl); None = memory only
     pcie_warn_per_hour: int = 20                 # correctable PCIe errors in the last hour from which a device is "warn" (any non-fatal or fatal error is "crit")
+    model_folders: tuple[str, ...] = ()          # more folders for model_search to look in, besides the ones the presets list (absolute paths)
+    model_search_depth: int = 3                  # how many levels of sub-folders model_search goes down in each folder
+    model_headers_file: Path | None = None       # where what each .gguf header says is kept (model_headers.json); None = memory only
     engine_caps_file: Path = Path("engine_caps.json")   # what the node found inside each image (version, backend, GPU families); rebuilt by scanning
     engine_scan_unlisted: bool = False           # true lets the node look inside any image on this machine, not only the ones a preset or recipe_images lists
     pcie_file: Path | None = None                # where the hourly PCIe error samples are kept so a restart finds them again (pcie_errors.jsonl); None = memory only
@@ -659,6 +662,17 @@ def load_config(path: str | Path) -> NodeConfig:
     if recipes_enabled and token is None and not lan_trust:
         raise ConfigError("recipes_enabled: true is refused without a token: recipes install software, so only a caller with the token may use them. "
                           f"Run `ainode token --write {path.name}` first, list your LAN in `lan_trust` (low protection), or leave recipes off")
+    model_folders = raw.get("model_folders") or []
+    if not isinstance(model_folders, list) or any(not isinstance(f, str) or not f.startswith("/") or ".." in f.split("/") or "\x00" in f for f in model_folders):
+        raise ConfigError("model_folders must be a list of absolute folder paths without '..', for example [/mnt/models, /home/me/llama]")
+    search_depth = raw.get("model_search_depth", 3)
+    if isinstance(search_depth, bool) or not isinstance(search_depth, int) or not 0 <= search_depth <= 6:
+        raise ConfigError("model_search_depth must be a whole number of levels between 0 and 6 (default 3)")
+    headers_name = raw.get("model_headers_file", "model_headers.json")
+    if headers_name in (None, "", False):
+        headers_name = None
+    elif not isinstance(headers_name, str) or "/" in headers_name or "\\" in headers_name:
+        raise ConfigError("model_headers_file must be a file name (default model_headers.json), or empty to keep what the headers say in memory only")
     engine_scan_unlisted = raw.get("engine_scan_unlisted", False)
     if not isinstance(engine_scan_unlisted, bool):
         raise ConfigError("engine_scan_unlisted must be true or false")
@@ -808,6 +822,9 @@ def load_config(path: str | Path) -> NodeConfig:
         history_file=(base / history_name).resolve() if history_name else None,
         pcie_warn_per_hour=pcie_warn,
         pcie_file=(base / pcie_name).resolve() if pcie_name else None,
+        model_folders=tuple(dict.fromkeys(f.rstrip("/") or "/" for f in model_folders)),
+        model_search_depth=search_depth,
+        model_headers_file=(base / headers_name).resolve() if headers_name else None,
         engine_caps_file=(base / engine_caps_name).resolve(),
         engine_scan_unlisted=engine_scan_unlisted,
         network_check_interval_seconds=net_interval,
