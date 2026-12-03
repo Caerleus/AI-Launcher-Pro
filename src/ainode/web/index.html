@@ -82,10 +82,10 @@
   th { color: var(--muted); font-weight: 600; font-size: .85rem; }
   .benchform { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin-top: 12px; }
   .benchform label { display: grid; gap: 4px; } .benchform input[type="number"] { width: 7rem; }
-  #chForm .grow { flex: 1 1 16rem; min-width: 0; } #chForm .chmodel { flex-grow: 2; flex-basis: 26rem; } #chForm select { width: 100%; }
-  #chForm .chgroup { display: grid; gap: 4px; }
-  #chForm .chpick, #chCards label { display: inline-flex; align-items: center; gap: 8px; }
-  #chForm .chpick, #chCards { padding-bottom: 6px; }
+  #chForm .grow, #profSteps .grow { flex: 1 1 16rem; min-width: 0; } #chForm .chmodel, #profSteps .chmodel { flex-grow: 2; flex-basis: 26rem; } #chForm select, #profSteps select { width: 100%; }
+  #chForm .chgroup, #profSteps .chgroup { display: grid; gap: 4px; }
+  #chForm .chpick, #chCards label, #profSteps .chpick, #profSteps .chcards label { display: inline-flex; align-items: center; gap: 8px; }
+  #chForm .chpick, #chCards, #profSteps .chpick, #profSteps .chcards { padding-bottom: 6px; }
   #chOut pre { white-space: pre-wrap; }
   #shellRisks { white-space: pre-wrap; }
   .rec { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
@@ -163,6 +163,7 @@
         <label>Context <select id="chCtx"></select></label>
         <label>Cache (K / V) <select id="chCache"><option value="f16">Native (f16)</option><option value="q8_0">q8 / q8</option><option value="q4_0">q4 / q4</option></select></label>
         <label class="chpick"><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
+        <label class="chpick"><input id="chMtp" type="checkbox"> MTP head (--spec-type draft-mtp)</label>
         <button id="chLoad" class="primary" type="submit" disabled>Load</button><button id="chRefresh" type="button">Refresh lists</button>
       </form>
       <div id="chOut" aria-live="polite"></div>
@@ -650,7 +651,7 @@ function showControl(info, status, presets, profiles) {
   (profiles && !profiles.__error ? profiles : []).forEach(p => {
     const slot = el("div", "slot"), head = el("div", "head");
     head.append(el("strong", "", "Profile " + p.id), el("span", "meta", p.description || ""), el("span", "tag" + (p.loaded ? " ok" : ""), p.loaded ? "loaded" : "not loaded"));
-    slot.append(head, el("div", "steps", (p.steps || []).map(s => s.preset + " on " + (s.gpu === "both" ? "all cards" : s.gpu === "cpu" ? "the CPU" : "GPU " + s.gpu)).join("  ·  ")));
+    slot.append(head, el("div", "steps", (p.steps || []).map(s => (s.preset || s.file.split("/").pop()) + " on " + (s.gpu === "both" ? "all cards" : s.gpu === "cpu" ? "the CPU" : "GPU " + s.gpu.replace(/,/g, " + "))).join("  ·  ")));
     if (may) {
       const acts = el("div", "acts"), load = el("button", "primary", "Load profile"), stop = el("button", "", "Stop profile");
       load.disabled = stop.disabled = CTL.working;
@@ -858,7 +859,7 @@ $("shellHdr").addEventListener("click", () => {
 $("benchForm").addEventListener("submit", benchRun);
 
 // ── profiles: create, change and remove a set of models from the page (the node checks it like the files it reads at start; a replaced or removed file is set aside, never deleted) ──
-const PROF = { presets: [], cards: [], editing: null, working: false };
+const PROF = { presets: [], cards: [], editing: null, working: false, opts: null };
 function profNote(text, bad) { const n = $("profMsg"); n.textContent = text || ""; n.style.color = bad ? "var(--crit)" : ""; }
 function profGpus(presetId) {
   const p = PROF.presets.find(x => x.id === presetId), allowed = (p && p.gpus) || [];
@@ -866,22 +867,51 @@ function profGpus(presetId) {
   const some = all.filter(([k]) => allowed.includes(k) || allowed.includes("any") && k !== "both" && k !== "cpu");
   return some.length ? some : all;
 }
+const CACHES = [["f16", "Native (f16)"], ["q8_0", "q8 / q8"], ["q4_0", "q4 / q4"]];
 function profStep(step) {
-  const row = el("div", "benchform"), preset = el("select"), gpu = el("select"), ctx = el("input"), del = el("button", "", "Remove step");
+  const row = el("div", "benchform"), kind = el("select"), del = el("button", "", "Remove step"), lab = (t, c, cls) => { const l = el("label", cls || "", t); l.append(c); return l; };
+  kind.replaceChildren(new Option("A preset", "preset"), new Option("A model file", "file"));
+  const free = !!(step && step.file); kind.value = free ? "file" : "preset";
+  // a preset: its own settings, the cards it allows
+  const preset = el("select"), gpu = el("select"), ctx = el("input");
   ctx.type = "number"; ctx.min = 512; ctx.step = 1; ctx.placeholder = "preset's own";
   preset.replaceChildren(...PROF.presets.map(p => new Option(p.id, p.id)));
   const fillGpu = keep => { const opts = profGpus(preset.value).map(([k, t]) => new Option(t, k)); if (keep && !opts.some(o => o.value === String(keep))) opts.push(new Option("GPU " + keep, String(keep))); gpu.replaceChildren(...opts); if (keep) gpu.value = String(keep); };
   if (step && step.preset) preset.value = step.preset;
-  fillGpu(step && step.gpu); if (step && step.context) ctx.value = step.context;
+  fillGpu(step && !free && step.gpu); if (step && !free && step.context) ctx.value = step.context;
   preset.addEventListener("change", () => fillGpu(gpu.value));
+  const byPreset = [lab("Preset ", preset), lab("Runs on ", gpu), lab("Context ", ctx)];
+  // a model file: the engine, the model and every setting chosen here, as in Load any model
+  const o = PROF.opts && !PROF.opts.__error ? PROF.opts : { images: [], models: [], cards: [] };
+  const image = el("select"), model = el("select"), fctx = el("select"), cache = el("select"), moe = document.createElement("input"), mtp = document.createElement("input"), cardsBox = el("div", "acts chcards");
+  const pick = (sel, items, keep) => { const opts = items.map(([v, t]) => new Option(t, v)); if (keep && !items.some(i => i[0] === keep)) opts.push(new Option(keep.split("/").pop(), keep)); sel.replaceChildren(...opts); if (keep) sel.value = keep; };
+  pick(image, o.images.map(i => [i.image, i.image]), step && step.image);
+  pick(model, o.models.filter(m => m.header_ok).map(m => [m.path, m.file + " · " + [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ")]), step && step.file);
+  const fillCtx = () => { const m = o.models.find(x => x.path === model.value), keep = fctx.value; pick(fctx, ctxItems(m && m.context_length)); fctx.value = [...fctx.options].some(x => x.value === keep) ? keep : "0"; };
+  fillCtx(); if (step && step.context !== undefined && free) { if (![...fctx.options].some(x => x.value === String(step.context))) fctx.append(new Option(String(step.context), String(step.context))); fctx.value = String(step.context); }
+  model.addEventListener("change", fillCtx);
+  pick(cache, CACHES); cache.value = (step && step.cache) || (PROF.opts && PROF.opts.defaults ? PROF.opts.defaults.cache : "q8_0");
+  moe.type = mtp.type = "checkbox"; moe.checked = !!(step && step.cpu_moe); mtp.checked = !!(step && step.mtp);
+  const have = ((free && step.gpu) || "").split(",");
+  PROF.cards.forEach(g => { const c = String(g.card), i = document.createElement("input"), l = el("label", "", "GPU " + c); i.type = "checkbox"; i.value = c; i.checked = have.includes(c); l.prepend(i); cardsBox.append(l); });
+  const cpu = document.createElement("input"), cpuL = el("label", "", "CPU"); cpu.type = "checkbox"; cpu.value = "cpu"; cpu.checked = have.includes("cpu"); cpuL.prepend(cpu); cardsBox.append(cpuL);
+  const grp = el("div", "chgroup"); grp.setAttribute("role", "group"); grp.setAttribute("aria-label", "Cards to run the model on"); grp.append(el("span", "", "Cards"), cardsBox);
+  const moeL = el("label", "chpick", " Experts in RAM (-cmoe)"), mtpL = el("label", "chpick", " MTP head (--spec-type draft-mtp)"); moeL.prepend(moe); mtpL.prepend(mtp);
+  const byFile = [grp, lab("Engine ", image, "grow"), lab("Model ", model, "grow chmodel"), lab("Context ", fctx), lab("Cache (K / V) ", cache), moeL, mtpL];
+  const show = () => { byPreset.forEach(n => n.hidden = kind.value !== "preset"); byFile.forEach(n => n.hidden = kind.value !== "file"); };
+  kind.addEventListener("change", show); show();
   del.type = "button"; del.addEventListener("click", () => row.remove());
-  const lab = (t, c) => { const l = el("label", "", t); l.append(c); return l; };
-  row.dataset.step = "1"; row.append(lab("Preset ", preset), lab("Runs on ", gpu), lab("Context ", ctx), del);
-  row._read = () => ({ preset: preset.value, gpu: gpu.value, ...(ctx.value ? { context: +ctx.value } : {}) });
+  row.dataset.step = "1"; row.append(lab("Step is ", kind), ...byPreset, ...byFile, del);
+  row._read = () => {
+    if (kind.value === "preset") return { preset: preset.value, gpu: gpu.value, ...(ctx.value ? { context: +ctx.value } : {}) };
+    const on = [...cardsBox.querySelectorAll("input:checked")].map(i => i.value), cards = on.includes("cpu") ? "cpu" : on.sort((a, b) => a - b).join(",");
+    return { file: model.value, image: image.value, gpu: cards, context: +fctx.value, cache: cache.value, ...(moe.checked ? { cpu_moe: true } : {}), ...(mtp.checked ? { mtp: true } : {}) };
+  };
   return row;
 }
-function profOpen(p) {
+async function profOpen(p) {
   PROF.editing = p ? p.id : null;
+  PROF.opts = await safe("model_load_options");                             // the engines and models a step can use
   $("profTitle").textContent = p ? "Edit profile " + p.id : "New profile";
   $("profId").value = p ? p.id : ""; $("profId").readOnly = !!p; $("profDesc").value = p ? p.description || "" : "";
   $("profSteps").replaceChildren(...(p ? p.steps : [{}]).map(profStep));
@@ -911,7 +941,7 @@ $("profClose").addEventListener("click", () => $("prof").close());
 $("profForm").addEventListener("submit", profSave);
 
 // ── Load any model: pick the cards, then the engine and model that can run on them (model_load_options), check (model_load_preview), load (model_load_start) ──
-const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false, ctxTouched: false, cacheTouched: false };
+const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false, ctxTouched: false, cacheTouched: false, mtpTouched: false };
 function chPicked() { return [...document.querySelectorAll("#chCards input:checked")].map(i => i.value); }
 function chCards() { const c = chPicked(); return c.includes("cpu") ? "cpu" : c.sort((a, b) => a - b).join(","); }
 function chArgs() {
@@ -919,6 +949,7 @@ function chArgs() {
   if ($("chCtx").value !== "") a.context = +$("chCtx").value;
   a.cache = $("chCache").value;
   if ($("chMoe").checked) a.cpu_moe = true;
+  if ($("chMtp").checked) a.mtp = true;
   return a;
 }
 function chSet(sel, items, none) { const keep = sel.value; sel.replaceChildren(...(items.length ? items : [[ "", none, true ]]).map(([v, t, off]) => { const o = new Option(t, v); o.disabled = !!off; return o; })); if (items.some(i => i[0] === keep)) sel.value = keep; sel.disabled = !items.length; }
@@ -946,11 +977,14 @@ function chRender(suggest) {
   if (suggest && g && g !== "cpu") return chGrow(r);
   chCheck();
 }
-function chContexts() {                                                    // what the model picked allows: the engine's own fit, its native size, or a fixed one
+function ctxItems(native) {                                                // the engine's own fit, the model's native size, or a fixed one below it
+  return [["0", "Fit to memory"], ...(native ? [[String(native), "Native (" + native + ")"]] : []), ...[131072, 65536, 32768, 16384, 8192].filter(n => !native || n < native).map(n => [String(n), String(n)])];
+}
+function chContexts() {                                                    // what the model picked allows
   const r = CH.opts, m = r && !r.__error && r.models.find(x => x.path === $("chModel").value), native = m && m.context_length;
-  const sizes = [131072, 65536, 32768, 16384, 8192].filter(n => !native || n < native);
   const keep = $("chCtx").value;
-  chSet($("chCtx"), [["0", "Fit to memory"], ...(native ? [[String(native), "Native (" + native + ")"]] : []), ...sizes.map(n => [String(n), String(n)])], "");
+  if (!CH.mtpTouched) $("chMtp").checked = !!(m && m.mtp_layers);
+  chSet($("chCtx"), ctxItems(native), "");
   if (CH.ctxTouched && [...$("chCtx").options].some(o => o.value === keep)) $("chCtx").value = keep;
   else if (r && !r.__error) { const want = String(r.defaults.context); $("chCtx").value = [...$("chCtx").options].some(o => o.value === want) ? want : "0"; }
   if (r && !r.__error && !CH.cacheTouched) $("chCache").value = r.defaults.cache;
@@ -987,6 +1021,7 @@ async function chCheck() {
   fill(out, el("div", "none", "Checking..."));
   const p = { file: a.file, image: a.image, gpus: a.gpus };
   if (a.cpu_moe) p.cpu_moe = "true";
+  if (a.mtp) p.mtp = "true";
   if (a.context !== undefined) p.context = a.context;
   p.cache = a.cache;
   const r = await safe("model_load_preview", p);
@@ -1006,6 +1041,7 @@ $("chModel").addEventListener("change", () => { chContexts(); return CH.opts && 
 $("chCtx").addEventListener("change", () => { CH.ctxTouched = true; chCheck(); });
 $("chCache").addEventListener("change", () => { CH.cacheTouched = true; chCheck(); });
 $("chMoe").addEventListener("change", chCheck);
+$("chMtp").addEventListener("change", () => { CH.mtpTouched = true; chCheck(); });
 $("chRefresh").addEventListener("click", () => chOptions(false));
 $("chForm").addEventListener("submit", ev => {
   ev.preventDefault();

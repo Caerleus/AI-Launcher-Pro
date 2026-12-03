@@ -179,6 +179,12 @@ class Preset(BaseModel):
         return v
 
 
+def adhoc_id(file: str) -> str:
+    """The id of the preset the node builds for a model file (its name or its path) chosen from the page or a profile (`adhoc-<model name>`)."""
+    stem = re.sub(r"[^a-z0-9]+", "-", file.rsplit("/", 1)[-1].lower().removesuffix(".gguf")).strip("-")[:22] or "model"
+    return f"adhoc-{stem}"
+
+
 def load_presets(directory: Path) -> dict[str, Preset]:
     presets: dict[str, Preset] = {}
     problems: list[str] = []

@@ -27,7 +27,7 @@ from .executor import Executor
 from .jobs import JobFailed, JobManager, UnknownJob
 from .launcher import ENGINE_BINARY, BadRequest, Busy, ImageUnavailable, Launcher, LaunchError, ProfileLoadFailed, cards_for, http_get, http_health, http_post_json
 from .permissions import Level, is_allowed
-from .presets import Preset
+from .presets import Preset, adhoc_id
 from .profiles import Profile, ProfileError, check_profile, set_aside, write_profile
 from .recipes import RecipeEngine, RecipeError, RecipeFailed
 from .wol import WOL_PORT, send_magic_packet
@@ -620,7 +620,7 @@ class NodeService:
         return image in listed or self.config.engine_scan_unlisted
 
     # ── choosing an engine and a model: look first, then load ────────────────────────────────────
-    def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None) -> dict:
+    def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None, mtp: bool = False) -> dict:
         """Everything model_load_preview shows and model_load_start checks: the model (one model_search found), the engine image, the cards, what the image can run on them,
         and the exact `docker run`. `errors` stop a load, `warnings` do not. Nothing runs and nothing is written, except that an image never looked into is looked into once."""
         if self._win:
@@ -677,8 +677,12 @@ class NodeService:
         failed_before = self.caps.file_failures(image, local[image]).get(file_key)
         if failed_before:
             errors.append(f"this file did not load with '{image}' last time ({failed_before}): another engine is needed, trying again changes nothing")
+        elif row.get("mtp_layers") and not mtp:
+            warnings.append(f"this file carries an MTP head ({row['mtp_layers']} extra layer): tick MTP to use it; an engine built without MTP support stops with 'missing tensor'")
         elif row.get("mtp_layers"):
-            warnings.append(f"this file carries an MTP head ({row['mtp_layers']} extra layer): an engine built without MTP support stops with 'missing tensor'; a preset that uses --spec-type draft-mtp shows which engine reads it")
+            warnings.append("MTP is on: only an engine built with MTP support (--spec-type draft-mtp) can read this file; any other stops with 'missing tensor'")
+        if mtp and not row.get("mtp_layers"):
+            errors.append("MTP was asked for but this file has no MTP head")
         total = [v["vram_bytes"] for k, v in gpuarch.cards(self.config.gpus, self._sys).items() if k in cards]
         if backend != "cpu" and not cpu_moe and total and all(total) and row["size_bytes"] > sum(total) * 0.98:
             errors.append(f"the model is {row['size_gb']} GB and the cards have {round(sum(total) / 1e9, 1)} GB of video memory in all: it will not fit (cpu_moe puts a mixture-of-experts model's experts in RAM)")
@@ -691,8 +695,7 @@ class NodeService:
         if trained and chosen > trained:
             errors.append(f"context {chosen} is more than the {trained} this model was trained for")
         ctype = cache or self.config.adhoc_cache_type
-        stem = re.sub(r"[^a-z0-9]+", "-", row["file"].lower().removesuffix(".gguf")).strip("-")[:22] or "model"
-        pid = f"adhoc-{stem}"
+        pid = adhoc_id(row["file"])
         taken = {p.port for k, p in self.presets.items() if k != pid}
         port = self.presets[pid].port if pid in self.presets else next((n for n in range(self.config.adhoc_port_start, 65536) if n not in taken), None)
         if port is None:
@@ -701,7 +704,7 @@ class NodeService:
         try:
             preset = Preset(id=pid, description=f"{row['file']} on {image} (chosen from the node, not a preset file)", file=row["file"], folders=[row["folder"]], image=image,
                             port=port, context=shown, context_max=trained or 1_048_576,
-                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (["--ctx-size", "0"] if fit else []))
+                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (["--ctx-size", "0"] if fit else []) + (["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"] if mtp else []))
             plan = self.launcher.plan_preset(preset, gpus, shown)
         except BadRequest as e:
             raise BadArguments(str(e)) from None
@@ -714,12 +717,12 @@ class NodeService:
                 "engine_can_run": ({k: caps[k] for k in ("backend", "targets", "version")} if caps else None), "_preset": preset, "_plan": plan}
 
     @action(Level.READ)
-    def model_load_preview(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:
+    def model_load_preview(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None, mtp: bool = False) -> dict:
         """What loading this model with this engine would do, and whether it can work, before anything starts. `file` is a `path` from `model_search`, `image` an image from `image_engines`,
-        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (0 = the engine fits it to the memory of the cards, up to what the model was trained for; default `adhoc_context`, which is 0 unless the owner set a number), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) are optional. The answer has `ok`, `errors`
+        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (0 = the engine fits it to the memory of the cards, up to what the model was trained for; default `adhoc_context`, which is 0 unless the owner set a number), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) and `mtp` (use the MTP head of a model that has one: `--spec-type draft-mtp`) are optional. The answer has `ok`, `errors`
         (they stop a load: the engine is built for another GPU family or backend, an architecture the engine did not know, a model larger than the cards' memory), `warnings`, the `cards` with their GPU
         `families`, what the `engine_can_run` (backend, GPU families, version), the `port` and the exact `command`. An image the node never looked into is looked into once (no network, no GPU)."""
-        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache)
+        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache, mtp)
         plan = out.pop("_plan")
         out.pop("_preset")
         out["command"] = list(plan.argv)
@@ -769,11 +772,11 @@ class NodeService:
                 "defaults": {"context": self.config.adhoc_context, "cache": self.config.adhoc_cache_type}}
 
     @action(Level.PRESET)
-    def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:
+    def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None, mtp: bool = False) -> dict:
         """Load a model with the engine and the cards you choose, without a preset file: the same checks as `model_load_preview` (a load with `errors` is refused), then the load of a preset the
         node builds for this one (`adhoc-<model>`, kept until the node restarts; stop it with `preset_stop`, reload it with this action). Containers that hold those cards are removed first.
         Returns a job_id at once; follow it with job_result. If the engine does not know the model's architecture the load fails and the node remembers it for this image."""
-        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache)
+        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache, mtp)
         preset, plan = out.pop("_preset"), out.pop("_plan")
         if out["errors"]:
             raise ActionFailed("; ".join(out["errors"]))
@@ -793,21 +796,27 @@ class NodeService:
             try:
                 result = self.launcher.load(plan, progress)
             except LaunchError as e:
-                if arch and "unknown model architecture" in str(e):
-                    self.caps.note_architecture(image, image_id, arch, "unsupported")
-                elif (m := re.search(r"(missing tensor '[^']{1,80}'|tensor '[^']{1,80}' has wrong shape)", str(e))):
-                    self.caps.note_file(image, image_id, file_key, m.group(1))          # this file, with this engine: reading it again will not work
+                self._learn(image, image_id, arch, file_key, str(e))
                 if not known:
                     self.presets.pop(preset.id, None)
                 raise
-            if arch:
-                self.caps.note_architecture(image, image_id, arch, "ok")
-            self.caps.note_file(image, image_id, file_key, None)
+            self._learn(image, image_id, arch, file_key, None)
             return result
         job = self.jobs.start("model_load_start", work, on_finish=lambda j: self.audit.record(source="job", action=f"model_load_start.{j.id}", args={"file": preset.file, "image": image, "gpus": gpus},
                                                                                               ok=j.error is None, error=j.error), start_now=False)
         self._after_audit(job.launch)
         return {"job_id": job.id, "state": "started", "preset": preset.id, "port": out["port"], "cards": out["cards"], "warnings": out["warnings"], "context": out["context"], "context_fit": out["context_fit"]}
+
+    def _learn(self, image: str, image_id: str, arch: str | None, file_key: str, error: str | None) -> None:
+        """Remember what a load taught: an architecture the engine did not know, a file it could not read (this file, with this engine: reading it again will not work), or that it works."""
+        if error is None:
+            if arch:
+                self.caps.note_architecture(image, image_id, arch, "ok")
+            self.caps.note_file(image, image_id, file_key, None)
+        elif arch and "unknown model architecture" in error:
+            self.caps.note_architecture(image, image_id, arch, "unsupported")
+        elif (m := re.search(r"(missing tensor '[^']{1,80}'|tensor '[^']{1,80}' has wrong shape)", error)):
+            self.caps.note_file(image, image_id, file_key, m.group(1))
 
     # ── the node's own door (not an action: the share token, not the main one, opens it; see server.py) ──
     def share_listing(self) -> list[dict]:
@@ -911,12 +920,12 @@ class NodeService:
         for p in self.profiles.values():
             loaded = bool(p.steps)
             for step in p.steps:
-                c = running.get(self.launcher.name_of(step.preset))
+                c = running.get(self.launcher.name_of(step.preset_id))
                 cards = set(cards_for(step.gpu, list(self.config.gpus)))
                 if c is None or set(c.gpus) != cards:
                     loaded = False
             out.append({"id": p.id, "description": p.description, "loaded": loaded,
-                        "steps": [{"preset": s.preset, "gpu": s.gpu, **({"context": s.context} if s.context else {})} for s in p.steps]})
+                        "steps": [s.model_dump(exclude_none=True, exclude_defaults=True) | {"gpu": s.gpu} for s in p.steps]})
         return out
 
     @action(Level.READ)
@@ -1188,14 +1197,36 @@ class NodeService:
         job_result: the phase reads `step 2/2: lfm on gpu 1`. If a step fails, the containers this job started are removed again and the
         result lists each step as ok, failed, rolled_back or not_run."""
         p = self._profile(profile)
+        added: list[str] = []                                          # presets the node builds for the free steps; taken back if the profile cannot start
+        learn: dict[int, tuple] = {}                                   # step number -> what a load of a free step teaches
         try:
-            plans = [self.launcher.plan(s.preset, s.gpu, s.context) for s in p.steps]
+            plans = []
+            for n, s in enumerate(p.steps, 1):
+                if not s.free:
+                    plans.append(self.launcher.plan(s.preset, s.gpu, s.context))
+                    continue
+                out = self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp)
+                if out["errors"]:
+                    raise ActionFailed(f"step {n} ({s.file}): " + "; ".join(out["errors"]))
+                preset = out["_preset"]
+                if preset.id not in self.presets:
+                    added.append(preset.id)
+                self.presets[preset.id] = preset                       # so the next free step gets another port
+                plans.append(out["_plan"])
+                size = next((m["size_bytes"] for m in self.model_search()["models"] if m["path"] == s.file), 0)
+                learn[n] = (s.image, engines_mod.local_images(self.executor).get(s.image, ""), out["architecture"], f"{preset.file}:{size}")
             self.launcher.check_images(plans)           # every step's image, before the first step starts
-        except BadRequest as e:
-            raise BadArguments(str(e)) from None
-        except LaunchError as e:
-            raise ActionFailed(str(e)) from None
+        except (BadRequest, BadArguments, ActionFailed, LaunchError) as e:
+            for pid in added:
+                self.presets.pop(pid, None)
+            if isinstance(e, BadRequest):
+                raise BadArguments(str(e)) from None
+            if isinstance(e, LaunchError):
+                raise ActionFailed(str(e)) from None
+            raise
         if self.launcher._lock.locked():
+            for pid in added:
+                self.presets.pop(pid, None)
             raise BusyError("another load or stop is in progress")
 
         def work(progress):
@@ -1206,9 +1237,19 @@ class NodeService:
             try:
                 steps = self.launcher.load_many(plans, progress, on_step)
             except ProfileLoadFailed as e:
+                for n, (image, image_id, arch, key) in learn.items():
+                    step = e.steps[n - 1]
+                    if step["status"] == "failed":
+                        self._learn(image, image_id, arch, key, step.get("error", ""))
+                for pid in added:
+                    self.presets.pop(pid, None)
                 raise JobFailed(str(e), {"profile": profile, "ready": False, "steps": e.steps}) from None
             except LaunchError as e:
+                for pid in added:
+                    self.presets.pop(pid, None)
                 raise JobFailed(str(e)) from None
+            for image, image_id, arch, key in learn.values():
+                self._learn(image, image_id, arch, key, None)
             return {"profile": profile, "ready": True, "steps": steps}
 
         job = self.jobs.start("profile_load_start", work,
@@ -1222,13 +1263,13 @@ class NodeService:
         """Stop and remove the containers of a profile's steps (only those that exist)."""
         p = self._profile(profile)
         try:
-            return {"profile": profile, **self.launcher.stop_names([self.launcher.name_of(s.preset) for s in p.steps])}
+            return {"profile": profile, **self.launcher.stop_names([self.launcher.name_of(s.preset_id) for s in p.steps])}
         except Busy as e:
             raise BusyError(str(e)) from None
 
     @action(Level.PRESET)
     def profile_save(self, id: str, steps: list[dict], description: str = "") -> dict:
-        """Create a profile, or replace one with the same id: `steps` is a list of {preset, gpu, context?}. It is checked like the files read at start
+        """Create a profile, or replace one with the same id: `steps` is a list of {preset, gpu, context?} (a preset of the node) or of {file, image, gpu, context?, cache?, cpu_moe?, mtp?} (a model chosen as `model_load_start` does; `gpu` may be several cards, "1,2"). It is checked like the files read at start
         (known presets, GPUs, images, ports, no shared GPU) and written as `<id>.yaml` in the profiles folder; a replaced file is MOVED into `_to_delete` there,
         never deleted. A profile whose models are running is refused: stop it first."""
         try:
@@ -1236,6 +1277,12 @@ class NodeService:
         except ValidationError as e:
             raise BadArguments("; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors())) from None
         problems = check_profile(profile, self.presets, sorted(self.config.gpus, key=int), self.config)
+        for n, s in enumerate(profile.steps, 1):
+            if s.free and not problems:                    # the model, the engine and the memory of a free step, as model_load_preview checks them
+                try:
+                    problems += [f"step {n} ({s.file}): {e}" for e in self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp)["errors"]]
+                except (BadArguments, ActionFailed, PermissionDenied) as e:
+                    problems.append(f"step {n} ({s.file}): {e}")
         if problems:
             raise BadArguments("the profile is not valid: " + "; ".join(problems))
         old = self.profiles.get(profile.id)
@@ -1267,7 +1314,7 @@ class NodeService:
 
     def _refuse_if_running(self, p: Profile, what: str) -> None:
         running = {c.name for c in self.launcher.containers(running_only=True)}
-        if any(self.launcher.name_of(s.preset) in running for s in p.steps):
+        if any(self.launcher.name_of(s.preset_id) in running for s in p.steps):
             raise BadArguments(f"profile {p.id} has models running: stop it first, it cannot be {what} now")
 
     @action(Level.PRESET)

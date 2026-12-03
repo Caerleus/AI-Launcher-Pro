@@ -28,7 +28,7 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 | `jobs.py` | Long operations as jobs: start returns an id, `job_result` waits a little |
 | `hardware.py` | Parsers for `rocm-smi` and `sensors` output |
 | `tokens.py` | Writes the token (0600 file) and its hash into the config as text; checks that they match |
-| `profiles.py` | Profiles: named sets of (preset, GPU) steps, validated at startup |
+| `profiles.py` | Profiles: named sets of steps (a preset on a GPU, or a model file with an engine and its own settings), validated at startup |
 | `identity.py` | Interfaces with MAC, IPv4, broadcast and the best-effort wake-on-LAN state (sysfs; `ip -j`, or an ioctl fallback) |
 | `wol.py` | The Wake-on-LAN magic packet and its UDP sender (no shell) |
 | `importer.py` | One-time import of presets from the existing `flux_model.sh` |

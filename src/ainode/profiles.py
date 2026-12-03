@@ -9,11 +9,11 @@ import time
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .config import ConfigError, NodeConfig
 from .launcher import BadRequest, cards_for
-from .presets import Preset
+from .presets import Preset, adhoc_id
 
 _ID = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 TRASH_DIR = "_to_delete"                       # inside the profiles folder: where a replaced or removed profile goes; the owner deletes it by hand
@@ -24,10 +24,37 @@ class ProfileError(Exception):
 
 
 class Step(BaseModel):
+    """One model of a profile: either a preset (`preset`) or a model file with the engine and the settings chosen here (`file` + `image`, like model_load_start)."""
     model_config = ConfigDict(extra="forbid")
-    preset: str
-    gpu: str = Field(pattern=r"^(\d+|both|cpu)$")
-    context: int | None = None                     # optional, within the preset's limit
+    preset: str | None = None
+    gpu: str = Field(pattern=r"^(\d+(,\d+)*|both|cpu)$")           # a card, several ('1,2'), every card or the cpu
+    context: int | None = None                     # preset step: within the preset's limit; free step: 0 = the engine fits it to memory
+    file: str | None = None                        # free step: a path from model_search
+    image: str | None = None                       # free step: an engine image
+    cache: str | None = Field(default=None, pattern=r"^[a-z0-9_]{2,8}$")
+    cpu_moe: bool = False
+    mtp: bool = False
+
+    @model_validator(mode="after")
+    def _kind(self) -> "Step":
+        if (self.preset is None) == (self.file is None):
+            raise ValueError("a step has either a preset or a file with an image, not both and not neither")
+        if self.file is None and (self.image or self.cache or self.cpu_moe or self.mtp):
+            raise ValueError("image, cache, cpu_moe and mtp belong to a step with a file; a preset step keeps the preset's own settings")
+        if self.file is not None and not self.image:
+            raise ValueError("a step with a file needs an image (the engine)")
+        if self.file is not None and self.context is not None and not (self.context == 0 or 512 <= self.context <= 1_048_576):
+            raise ValueError("context must be 0 (fit to memory) or between 512 and 1048576")
+        return self
+
+    @property
+    def free(self) -> bool:
+        return self.file is not None
+
+    @property
+    def preset_id(self) -> str:
+        """The id of the preset this step loads (for a free step, the one the node builds from the file)."""
+        return self.preset if self.preset is not None else adhoc_id(self.file or "")
 
 
 class Profile(BaseModel):
@@ -44,10 +71,22 @@ def check_profile(profile: Profile, presets: dict[str, Preset], gpu_keys: list[s
     used_cards: dict[str, int] = {}
     used_ports: dict[int, int] = {}
     for n, step in enumerate(profile.steps, 1):
-        where = f"step {n} ({step.preset} on gpu {step.gpu})"
-        if step.preset in seen_presets:
-            problems.append(f"{where}: preset '{step.preset}' is already used by step {seen_presets[step.preset]}")
-        seen_presets.setdefault(step.preset, n)
+        label = step.preset_id if not step.free else step.file
+        where = f"step {n} ({label} on gpu {step.gpu})"
+        if step.preset_id in seen_presets:
+            problems.append(f"{where}: '{label}' is already used by step {seen_presets[step.preset_id]}")
+        seen_presets.setdefault(step.preset_id, n)
+        if step.free:
+            try:
+                cards = cards_for(step.gpu, gpu_keys)
+            except BadRequest as e:
+                problems.append(f"{where}: {e}")
+                cards = ()
+            for card in cards:
+                if card in used_cards:
+                    problems.append(f"{where}: gpu {card} is already used by step {used_cards[card]} (steps must not share a GPU; 'both' uses every GPU)")
+                used_cards.setdefault(card, n)
+            continue                                   # the model, the engine and the memory of a free step are checked against the node when it is saved or loaded
         preset = presets.get(step.preset)
         if preset is None:
             problems.append(f"{where}: unknown preset (available: {', '.join(sorted(presets)) or 'none'})")
@@ -114,7 +153,7 @@ def load_profiles(directory: Path, presets: dict[str, Preset], config: NodeConfi
 
 
 def profile_text(profile: Profile) -> str:
-    data = profile.model_dump(exclude_none=True)
+    data = profile.model_dump(exclude_none=True, exclude_defaults=True)
     if not data.get("description"):
         data.pop("description", None)
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
