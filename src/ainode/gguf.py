@@ -88,7 +88,7 @@ class _Reader:
 
 
 def read_header(path: str | Path) -> dict:
-    """{"ok": True, "architecture", "name", "size_label", "quant", "context_length", "layers", "experts", "version"} (a key the file lacks is None),
+    """{"ok": True, "architecture", "name", "size_label", "quant", "context_length", "layers", "experts", "mtp_layers", "version"} (a key the file lacks is None),
     or {"ok": False, "why": "..."}."""
     try:
         with open(path, "rb") as f:
@@ -119,4 +119,5 @@ def read_header(path: str | Path) -> dict:
             "quant": (FILE_TYPES.get(ftype, f"file_type {ftype}") if isinstance(ftype, int) else None),
             "context_length": found.get(f"{arch}.context_length") if arch else None,
             "layers": found.get(f"{arch}.block_count") if arch else None,
-            "experts": found.get(f"{arch}.expert_count") if arch else None}
+            "experts": found.get(f"{arch}.expert_count") if arch else None,
+            "mtp_layers": found.get(f"{arch}.nextn_predict_layers") if arch else None}      # extra layers that predict the next tokens (a multi-token-prediction head)

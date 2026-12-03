@@ -197,6 +197,31 @@ class CapsStore:
             return {}
         return {a: v for a, v in entry["architectures"].items() if v in ("ok", "unsupported")}
 
+    def file_failures(self, image: str, image_id: str | None) -> dict[str, str]:
+        """{"<file>:<size>": reason} for model files that stopped on their own with this image (a missing tensor ...): a file the engine cannot read does not become readable by trying again."""
+        entry = self._raw().get(image)
+        if not isinstance(entry, dict) or not image_id or entry.get("image_id") != image_id or not isinstance(entry.get("files"), dict):
+            return {}
+        return {k: v for k, v in entry["files"].items() if isinstance(v, str)}
+
+    def note_file(self, image: str, image_id: str, key: str, reason: str | None) -> None:
+        """Remember why a file did not load with this image, or (reason None) forget it because it loaded."""
+        if not image_id:
+            return
+        with self._lock:
+            entries = self._raw()
+            entry = entries.get(image) if isinstance(entries.get(image), dict) and entries[image].get("image_id") == image_id else {"image_id": image_id}
+            files = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+            if reason is None:
+                if key not in files:
+                    return
+                files.pop(key)
+            else:
+                files[key] = reason[:200]
+            entry["files"] = files
+            entries[image] = entry
+            self._write(entries)
+
     def _write(self, entries: dict) -> None:
         fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".engcaps-")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -207,8 +232,10 @@ class CapsStore:
         with self._lock:
             entries = self._raw()
             old = entries.get(image) if isinstance(entries.get(image), dict) else {}
-            kept = old.get("architectures") if old.get("image_id") == image_id and isinstance(old.get("architectures"), dict) else {}
-            entries[image] = {"image_id": image_id, "engine": engine, **caps, "architectures": kept,
+            same = old.get("image_id") == image_id
+            kept = old.get("architectures") if same and isinstance(old.get("architectures"), dict) else {}
+            files = old.get("files") if same and isinstance(old.get("files"), dict) else {}
+            entries[image] = {"image_id": image_id, "engine": engine, **caps, "architectures": kept, "files": files,
                               "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._clock()))}
             self._write(entries)
 

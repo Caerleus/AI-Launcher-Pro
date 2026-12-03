@@ -385,7 +385,7 @@ class NodeConfig:
     history_file: Path | None = None             # where they are kept on disk so a restart finds them again (history.jsonl); None = memory only
     pcie_warn_per_hour: int = 20                 # correctable PCIe errors in the last hour from which a device is "warn" (any non-fatal or fatal error is "crit")
     adhoc_port_start: int = 8200                 # model_load_start gives a model of its own choosing the first free port from here up (presets keep their own ports)
-    adhoc_context: int = 8192                    # the context model_load_start uses when none is asked for (never more than the model was trained for)
+    adhoc_context: int = 0                       # the context model_load_start uses when none is asked for: 0 = the engine fits it to the memory of the cards (up to what the model was trained for)
     adhoc_cache_type: str = "q8_0"               # the KV cache type (--cache-type-k and -v) model_load_start uses
     model_folders: tuple[str, ...] = ()          # more folders for model_search to look in, besides the ones the presets list (absolute paths)
     model_search_depth: int = 3                  # how many levels of sub-folders model_search goes down in each folder
@@ -668,9 +668,9 @@ def load_config(path: str | Path) -> NodeConfig:
     adhoc_port = raw.get("adhoc_port_start", 8200)
     if isinstance(adhoc_port, bool) or not isinstance(adhoc_port, int) or not 1024 <= adhoc_port <= 65000:
         raise ConfigError("adhoc_port_start must be a port number between 1024 and 65000 (default 8200)")
-    adhoc_context = raw.get("adhoc_context", 8192)
-    if isinstance(adhoc_context, bool) or not isinstance(adhoc_context, int) or not 512 <= adhoc_context <= 1_048_576:
-        raise ConfigError("adhoc_context must be a whole number of tokens between 512 and 1048576 (default 8192)")
+    adhoc_context = raw.get("adhoc_context", 0)
+    if isinstance(adhoc_context, bool) or not isinstance(adhoc_context, int) or not (adhoc_context == 0 or 512 <= adhoc_context <= 1_048_576):
+        raise ConfigError("adhoc_context must be 0 (the engine fits it to memory) or a whole number of tokens between 512 and 1048576")
     adhoc_cache = raw.get("adhoc_cache_type", "q8_0")
     if not isinstance(adhoc_cache, str) or not re.fullmatch(r"[a-z0-9_]{2,8}", adhoc_cache):
         raise ConfigError("adhoc_cache_type must be a cache type such as f16, q8_0 or q4_0")

@@ -42,7 +42,7 @@ gpus:
 # model_headers_file: model_headers.json   # where what the headers say is kept so the next search is instant; empty = memory only
 # engine_scan_unlisted: false  # true lets image_engine_register look inside ANY image on this machine (not only the ones a preset or recipe_images names): the image runs for a moment with no network, no GPU and a read-only file system. What it finds is kept in engine_caps.json (engine_caps_file).
 # adhoc_port_start: 8200     # model_load_start (a model loaded with the engine and cards you choose, without a preset file) takes the first port from here up that no preset uses
-# adhoc_context: 8192        # the context it uses when none is asked for (never more than the model was trained for)
+# adhoc_context: 0           # the context it uses when none is asked for: 0 = the engine fits it to the memory of the cards (up to what the model was trained for); or a number of tokens
 # adhoc_cache_type: q8_0     # the KV cache type (--cache-type-k and --cache-type-v) it uses: f16, q8_0, q4_0 ...
 # cpu_threads: 4             # --threads for models on the cpu (preset gpu: "cpu"); default: physical cores - 1, never more than the cores
 # fan_stop_ok_below_c: 60   # a fan at 0 RPM is normal while its card is cooler than this many degrees (edge temperature); at or above it, or with no temperature to judge by, it is an alarm. 0 = always an alarm.

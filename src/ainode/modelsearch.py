@@ -54,7 +54,8 @@ class HeaderCache:
         with self._lock:
             entries = self._load()
             hit = entries.get(path)
-            if isinstance(hit, dict) and hit.get("size") == size and hit.get("mtime") == mtime and isinstance(hit.get("header"), dict):
+            if isinstance(hit, dict) and hit.get("size") == size and hit.get("mtime") == mtime and isinstance(hit.get("header"), dict) \
+                    and (not hit["header"].get("ok") or "mtp_layers" in hit["header"]):          # an entry written before the MTP key existed is read again
                 return hit["header"]
         header = self._reader(path)
         with self._lock:
@@ -139,7 +140,7 @@ def search(roots: list[tuple[str, str]], depth: int, cache: HeaderCache, used: d
                 row = {"path": full, "folder": str(folder), "file": first[0], "kind": "mmproj" if "mmproj" in first[0].lower() else "model",
                        "size_bytes": size, "size_gb": round(size / 1e9, 2), "shards": len(parts), "used_by": users, "in_preset_folder": str(folder) == root and origin == "preset",
                        "header_ok": bool(head.get("ok")), "header_why": head.get("why")}
-                for k in ("architecture", "name", "size_label", "quant", "context_length", "layers", "experts"):
+                for k in ("architecture", "name", "size_label", "quant", "context_length", "layers", "experts", "mtp_layers"):
                     row[k] = head.get(k)
                 named = quant_in_name(first[0])
                 if named:

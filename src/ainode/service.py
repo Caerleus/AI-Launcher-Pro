@@ -673,13 +673,21 @@ class NodeService:
             errors.append(f"the engine in '{image}' did not know the architecture '{arch}' the last time it tried (a model of this kind needs another engine)")
         elif arch and learned.get(arch) != "ok":
             warnings.append(f"no '{arch}' model has loaded with '{image}' yet: if its engine does not know the architecture the load fails, and the node remembers it")
+        file_key = f"{row['file']}:{row['size_bytes']}"
+        failed_before = self.caps.file_failures(image, local[image]).get(file_key)
+        if failed_before:
+            errors.append(f"this file did not load with '{image}' last time ({failed_before}): another engine is needed, trying again changes nothing")
+        elif row.get("mtp_layers"):
+            warnings.append(f"this file carries an MTP head ({row['mtp_layers']} extra layer): an engine built without MTP support stops with 'missing tensor'; a preset that uses --spec-type draft-mtp shows which engine reads it")
         total = [v["vram_bytes"] for k, v in gpuarch.cards(self.config.gpus, self._sys).items() if k in cards]
         if backend != "cpu" and not cpu_moe and total and all(total) and row["size_bytes"] > sum(total) * 0.98:
             errors.append(f"the model is {row['size_gb']} GB and the cards have {round(sum(total) / 1e9, 1)} GB of video memory in all: it will not fit (cpu_moe puts a mixture-of-experts model's experts in RAM)")
         trained = row["context_length"] if isinstance(row["context_length"], int) and row["context_length"] > 0 else None
-        chosen = context if context is not None else min(self.config.adhoc_context, trained or self.config.adhoc_context)
-        if isinstance(chosen, bool) or not isinstance(chosen, int) or not 512 <= chosen <= 1_048_576:
-            raise BadArguments("context must be a whole number between 512 and 1048576")
+        wanted = context if context is not None else self.config.adhoc_context
+        if isinstance(wanted, bool) or not isinstance(wanted, int) or not (wanted == 0 or 512 <= wanted <= 1_048_576):
+            raise BadArguments("context must be 0 (the engine fits it to memory) or a whole number between 512 and 1048576")
+        fit = wanted == 0
+        chosen = min(trained or 262_144, 1_048_576) if fit else wanted
         if trained and chosen > trained:
             errors.append(f"context {chosen} is more than the {trained} this model was trained for")
         ctype = cache or self.config.adhoc_cache_type
@@ -693,7 +701,7 @@ class NodeService:
         try:
             preset = Preset(id=pid, description=f"{row['file']} on {image} (chosen from the node, not a preset file)", file=row["file"], folders=[row["folder"]], image=image,
                             port=port, context=shown, context_max=trained or 1_048_576,
-                            cache={"k": ctype, "v": ctype}, args=["-cmoe"] if cpu_moe else [])
+                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (["--ctx-size", "0"] if fit else []))
             plan = self.launcher.plan_preset(preset, gpus, shown)
         except BadRequest as e:
             raise BadArguments(str(e)) from None
@@ -702,14 +710,13 @@ class NodeService:
         except ValueError as e:                                          # a cache type or context the preset rules refuse
             raise BadArguments(str(e).splitlines()[-1] if str(e) else "the choice was refused") from None
         return {"ok": not errors, "errors": errors, "warnings": warnings, "preset": pid, "file": row["file"], "architecture": arch, "image": image, "backend": backend,
-                "cards": list(cards), "families": families, "context": shown, "port": port, "engine": engine or ENGINE_BINARY,
+                "cards": list(cards), "families": families, "context": shown, "context_fit": fit, "cache": ctype, "port": port, "engine": engine or ENGINE_BINARY,
                 "engine_can_run": ({k: caps[k] for k in ("backend", "targets", "version")} if caps else None), "_preset": preset, "_plan": plan}
 
     @action(Level.READ)
     def model_load_preview(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:
         """What loading this model with this engine would do, and whether it can work, before anything starts. `file` is a `path` from `model_search`, `image` an image from `image_engines`,
-        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (default `adhoc_context`, never more than the
-        model was trained for), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) are optional. The answer has `ok`, `errors`
+        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (0 = the engine fits it to the memory of the cards, up to what the model was trained for; default `adhoc_context`, which is 0 unless the owner set a number), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) are optional. The answer has `ok`, `errors`
         (they stop a load: the engine is built for another GPU family or backend, an architecture the engine did not know, a model larger than the cards' memory), `warnings`, the `cards` with their GPU
         `families`, what the `engine_can_run` (backend, GPU families, version), the `port` and the exact `command`. An image the node never looked into is looked into once (no network, no GPU)."""
         out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache)
@@ -758,7 +765,8 @@ class NodeService:
         total = [info[k]["vram_bytes"] for k in picked if k in info] if picked and backend != "cpu" else []
         capacity = sum(total) if total and all(total) else None
         models = [{**m, "fits": None if capacity is None else m["size_bytes"] <= capacity * 0.98} for m in self.model_search()["models"] if m["kind"] != "mmproj"]
-        return {"gpus": gpus, "cards": cards, "images": images, "models": models, "vram_bytes": capacity}
+        return {"gpus": gpus, "cards": cards, "images": images, "models": models, "vram_bytes": capacity,
+                "defaults": {"context": self.config.adhoc_context, "cache": self.config.adhoc_cache_type}}
 
     @action(Level.PRESET)
     def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:
@@ -777,6 +785,7 @@ class NodeService:
             raise BusyError("another load or stop is in progress")
         image_id = engines_mod.local_images(self.executor).get(image, "")
         arch = out["architecture"]
+        file_key = f"{preset.file}:{next((m['size_bytes'] for m in self.model_search()['models'] if m['path'] == file), 0)}"
         known = preset.id in self.presets
         self.presets[preset.id] = preset
 
@@ -786,16 +795,19 @@ class NodeService:
             except LaunchError as e:
                 if arch and "unknown model architecture" in str(e):
                     self.caps.note_architecture(image, image_id, arch, "unsupported")
+                elif (m := re.search(r"(missing tensor '[^']{1,80}'|tensor '[^']{1,80}' has wrong shape)", str(e))):
+                    self.caps.note_file(image, image_id, file_key, m.group(1))          # this file, with this engine: reading it again will not work
                 if not known:
                     self.presets.pop(preset.id, None)
                 raise
             if arch:
                 self.caps.note_architecture(image, image_id, arch, "ok")
+            self.caps.note_file(image, image_id, file_key, None)
             return result
         job = self.jobs.start("model_load_start", work, on_finish=lambda j: self.audit.record(source="job", action=f"model_load_start.{j.id}", args={"file": preset.file, "image": image, "gpus": gpus},
                                                                                               ok=j.error is None, error=j.error), start_now=False)
         self._after_audit(job.launch)
-        return {"job_id": job.id, "state": "started", "preset": preset.id, "port": out["port"], "cards": out["cards"], "warnings": out["warnings"]}
+        return {"job_id": job.id, "state": "started", "preset": preset.id, "port": out["port"], "cards": out["cards"], "warnings": out["warnings"], "context": out["context"], "context_fit": out["context_fit"]}
 
     # ── the node's own door (not an action: the share token, not the main one, opens it; see server.py) ──
     def share_listing(self) -> list[dict]:

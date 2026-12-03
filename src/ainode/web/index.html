@@ -160,7 +160,8 @@
         <div class="chgroup" role="group" aria-label="Cards to run the model on"><span>Cards</span><div id="chCards" class="acts"></div></div>
         <label class="grow">Engine <select id="chImage"></select></label>
         <label class="grow chmodel">Model <select id="chModel"></select></label>
-        <label>Context <input id="chCtx" type="number" min="512" step="1" inputmode="numeric" placeholder="default"></label>
+        <label>Context <select id="chCtx"></select></label>
+        <label>Cache (K / V) <select id="chCache"><option value="f16">Native (f16)</option><option value="q8_0">q8 / q8</option><option value="q4_0">q4 / q4</option></select></label>
         <label class="chpick"><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
         <button id="chLoad" class="primary" type="submit" disabled>Load</button><button id="chRefresh" type="button">Refresh lists</button>
       </form>
@@ -910,12 +911,13 @@ $("profClose").addEventListener("click", () => $("prof").close());
 $("profForm").addEventListener("submit", profSave);
 
 // ── Load any model: pick the cards, then the engine and model that can run on them (model_load_options), check (model_load_preview), load (model_load_start) ──
-const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false };
+const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false, ctxTouched: false, cacheTouched: false };
 function chPicked() { return [...document.querySelectorAll("#chCards input:checked")].map(i => i.value); }
 function chCards() { const c = chPicked(); return c.includes("cpu") ? "cpu" : c.sort((a, b) => a - b).join(","); }
 function chArgs() {
   const a = { file: $("chModel").value, image: $("chImage").value, gpus: chCards() };
-  if ($("chCtx").value) a.context = +$("chCtx").value;
+  if ($("chCtx").value !== "") a.context = +$("chCtx").value;
+  a.cache = $("chCache").value;
   if ($("chMoe").checked) a.cpu_moe = true;
   return a;
 }
@@ -940,8 +942,18 @@ function chRender(suggest) {
   const reach = picked.concat(img ? img.also : []).reduce((n, k) => n + vram(k), 0);       // what the cards picked and the ones this engine could add hold together
   const models = r.models.filter(m => m.header_ok && (!reach || m.size_bytes <= reach * 0.98));
   chSet($("chModel"), g ? models.map(m => [m.path, m.file + " · " + [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ") + (m.fits === false ? " · needs more cards" : "")]) : [], g ? "No model fits these cards" : "Pick a card first");
+  chContexts();
   if (suggest && g && g !== "cpu") return chGrow(r);
   chCheck();
+}
+function chContexts() {                                                    // what the model picked allows: the engine's own fit, its native size, or a fixed one
+  const r = CH.opts, m = r && !r.__error && r.models.find(x => x.path === $("chModel").value), native = m && m.context_length;
+  const sizes = [131072, 65536, 32768, 16384, 8192].filter(n => !native || n < native);
+  const keep = $("chCtx").value;
+  chSet($("chCtx"), [["0", "Fit to memory"], ...(native ? [[String(native), "Native (" + native + ")"]] : []), ...sizes.map(n => [String(n), String(n)])], "");
+  if (CH.ctxTouched && [...$("chCtx").options].some(o => o.value === keep)) $("chCtx").value = keep;
+  else if (r && !r.__error) { const want = String(r.defaults.context); $("chCtx").value = [...$("chCtx").options].some(o => o.value === want) ? want : "0"; }
+  if (r && !r.__error && !CH.cacheTouched) $("chCache").value = r.defaults.cache;
 }
 function chGrow(r) {                                                       // a model too big for the cards picked: add the other cards this engine can run, one at a time, until it fits
   const img = r.images.find(i => i.image === $("chImage").value), all = r.models.find(x => x.path === $("chModel").value);
@@ -974,8 +986,9 @@ async function chCheck() {
   if (!a.file || !a.image || !a.gpus) return fill(out, el("div", "none", "Choose at least one card, an engine and a model."));
   fill(out, el("div", "none", "Checking..."));
   const p = { file: a.file, image: a.image, gpus: a.gpus };
-  if (a.context) p.context = a.context;
   if (a.cpu_moe) p.cpu_moe = "true";
+  if (a.context !== undefined) p.context = a.context;
+  p.cache = a.cache;
   const r = await safe("model_load_preview", p);
   if (seq !== CH.seq) return;                                              // an older answer arriving late
   const line = (text, color) => { const n = el("div", "note", text); if (color) n.style.color = color; return n; };
@@ -983,14 +996,16 @@ async function chCheck() {
   const kids = [];
   r.errors.forEach(t => kids.push(line("Will not work: " + t, "var(--crit)")));
   r.warnings.forEach(t => kids.push(line(t, "var(--warn)")));
-  if (r.ok) kids.unshift(el("div", "note", "Fits: " + [r.cards.map(c => "GPU " + c + (r.families[c] ? " (" + r.families[c] + ")" : "")).join(", "), "context " + r.context, "port " + r.port].join(" · ")));
+  if (r.ok) kids.unshift(el("div", "note", "Fits: " + [r.cards.map(c => "GPU " + c + (r.families[c] ? " (" + r.families[c] + ")" : "")).join(", "), (r.context_fit ? "context fit to memory (at most " + r.context + ")" : "context " + r.context), "cache " + r.cache, "port " + r.port].join(" · ")));
   kids.push(el("pre", "", r.command.join(" ")));
   fill(out, ...kids);
   CH.ok = !!r.ok; $("chLoad").disabled = !(CH.ok && CH.may) || CTL.working;
 }
 $("chImage").addEventListener("change", () => CH.opts && !CH.opts.__error ? chRender(true) : chCheck());      // another engine can reach other cards and other models
-$("chModel").addEventListener("change", () => CH.opts && !CH.opts.__error && chCards() && chCards() !== "cpu" ? chGrow(CH.opts) : chCheck());
-["chCtx", "chMoe"].forEach(id => $(id).addEventListener("change", chCheck));
+$("chModel").addEventListener("change", () => { chContexts(); return CH.opts && !CH.opts.__error && chCards() && chCards() !== "cpu" ? chGrow(CH.opts) : chCheck(); });
+$("chCtx").addEventListener("change", () => { CH.ctxTouched = true; chCheck(); });
+$("chCache").addEventListener("change", () => { CH.cacheTouched = true; chCheck(); });
+$("chMoe").addEventListener("change", chCheck);
 $("chRefresh").addEventListener("click", () => chOptions(false));
 $("chForm").addEventListener("submit", ev => {
   ev.preventDefault();

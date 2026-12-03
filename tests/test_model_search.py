@@ -41,7 +41,7 @@ def make_gguf(path, arch="llama", ftype=15, extra_before=b"", n_extra=0, tokeniz
 def test_reads_what_the_header_says_and_stops_at_the_tokenizer(tmp_path):
     h = read_header(make_gguf(tmp_path / "a.gguf"))
     assert h == {"ok": True, "version": 3, "architecture": "llama", "name": "Test Model", "size_label": None, "quant": "Q4_K_M",
-                 "context_length": 32768, "layers": 40, "experts": 8}
+                 "context_length": 32768, "layers": 40, "experts": 8, "mtp_layers": None}
 
 
 def test_steps_over_values_it_does_not_want(tmp_path):
@@ -142,7 +142,7 @@ def test_headers_are_read_once_and_again_when_the_file_changes(tmp_path):
 
     def reader(path):
         calls.append(path)
-        return {"ok": True, "architecture": "llama"}
+        return {"ok": True, "architecture": "llama", "mtp_layers": None}
     f = tmp_path / "m.gguf"
     f.write_bytes(b"1234")
     cache = HeaderCache(tmp_path / "cache.json", reader)

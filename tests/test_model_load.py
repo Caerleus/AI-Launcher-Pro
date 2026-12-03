@@ -4,6 +4,7 @@ import os
 import pytest
 
 from ainode import gpuarch
+from ainode.modelsearch import HeaderCache, search
 from ainode.executor import CommandResult
 from ainode.launcher import cards_for
 
@@ -103,7 +104,7 @@ def test_preview_ok_on_a_matching_card(make_service, machine, tmp_path):
     svc, docker = svc_for(make_service, machine, tmp_path)
     r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
     assert r["ok"] and r["errors"] == [] and r["cards"] == ["1"] and r["families"] == {"1": "gfx906"}
-    assert r["preset"].startswith("adhoc-big-q4-k-m") and r["port"] == 8300 and r["context"] == 8192
+    assert r["preset"].startswith("adhoc-big-q4-k-m") and r["port"] == 8300 and r["context"] == 32768 and r["context_fit"] is True      # no context asked: the engine fits it, up to the trained one
     assert r["engine_can_run"]["targets"] == ["gfx906"]
     cmd = r["command"]
     assert "img906" in cmd and "--cache-type-k" in cmd and cmd[cmd.index("--cache-type-k") + 1] == "q8_0"
@@ -222,7 +223,7 @@ def test_the_adhoc_settings_are_checked(tmp_path):
         with pytest.raises(ConfigError, match=key):
             load_config(write_config(tmp_path, **{key: value}))
     cfg = load_config(write_config(tmp_path))
-    assert (cfg.adhoc_port_start, cfg.adhoc_context, cfg.adhoc_cache_type) == (8200, 8192, "q8_0")
+    assert (cfg.adhoc_port_start, cfg.adhoc_context, cfg.adhoc_cache_type) == (8200, 0, "q8_0")
 
 
 def test_a_container_that_exits_fails_the_load_at_once_with_its_log(make_service, machine, tmp_path):
@@ -302,3 +303,78 @@ def test_options_refuse_a_bad_card_choice(make_service, machine, tmp_path):
 def test_options_hide_images_the_owner_did_not_allow(make_service, machine, tmp_path):
     svc = make_service(ScanDocker({"img906": SCAN_ROCM_906}))
     assert svc.dispatch("model_load_options", {}, "test")["images"] == []
+
+
+# ── context, cache, MTP heads and files an engine cannot read ─────────────────────────────
+def test_no_context_asked_lets_the_engine_fit_it_and_a_number_is_used_as_it_is(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    f = model(tmp_path)
+    auto = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    cmd = auto["command"]
+    assert cmd[cmd.index("--ctx-size") + 1] == "32768" and cmd[-2:] == ["--ctx-size", "0"]           # the node's own value, then the preset's 0: the last wins
+    fixed = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "context": 16384}, "test")
+    assert fixed["context_fit"] is False and fixed["context"] == 16384 and "0" != fixed["command"][fixed["command"].index("--ctx-size") + 1]
+    assert svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "context": 0}, "test")["context_fit"] is True
+
+
+@pytest.mark.parametrize("cache", ["f16", "q8_0", "q4_0"])
+def test_the_cache_type_is_used_for_keys_and_values(make_service, machine, tmp_path, cache):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "1", "cache": cache}, "test")
+    c = r["command"]
+    assert r["cache"] == cache and c[c.index("--cache-type-k") + 1] == cache and c[c.index("--cache-type-v") + 1] == cache
+
+
+def test_options_say_the_defaults(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    assert svc.dispatch("model_load_options", {}, "test")["defaults"] == {"context": 0, "cache": "q8_0"}
+
+
+def mtp_model(tmp_path):
+    from test_model_search import _kv, U32
+    d = tmp_path / "models"
+    d.mkdir(exist_ok=True)
+    return str(make_gguf(d / "Swift-IQ3_S-mtp.gguf", arch="qwen35", extra_before=_kv("qwen35.nextn_predict_layers", U32, 1), n_extra=1))
+
+
+def test_a_file_with_an_mtp_head_is_flagged_before_the_load(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": mtp_model(tmp_path), "image": "img906", "gpus": "1"}, "test")
+    assert r["ok"] and any("MTP head" in w and "missing tensor" in w for w in r["warnings"])
+    assert not any("MTP head" in w for w in svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "1"}, "test")["warnings"])
+
+
+def test_a_file_that_failed_with_a_missing_tensor_is_refused_with_that_engine_next_time(make_service, machine, tmp_path):
+    f = mtp_model(tmp_path)
+    docker = ScanDocker({"img906": SCAN_ROCM_906, "other": SCAN_ROCM_906})
+    docker.log, docker.exited = "llama_model_load: error loading model: missing tensor 'blk.64.ssm_conv1d.weight'", True
+    svc = make_service(docker, engine_scan_unlisted=True, health=lambda h, p: False)
+    started = svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert wait(svc, started["job_id"])["state"] == "failed"
+    r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert not r["ok"] and "missing tensor 'blk.64.ssm_conv1d.weight'" in r["errors"][0] and "another engine" in r["errors"][0]
+    assert svc.dispatch("model_load_preview", {"file": f, "image": "other", "gpus": "1"}, "test")["ok"]          # another image is not blamed
+
+
+def test_a_file_that_loads_clears_an_old_failure(make_service, machine, tmp_path):
+    f = model(tmp_path)
+    docker = ScanDocker({"img906": SCAN_ROCM_906})
+    svc = make_service(docker, engine_scan_unlisted=True)
+    size = os.path.getsize(f)
+    svc.caps.set("img906", "abc123def456", "/app/llama-server", {"backend": "rocm", "targets": ["gfx906"], "version": None})
+    svc.caps.note_file("img906", "abc123def456", f"Big-Q4_K_M.gguf:{size}", "missing tensor 'x'")
+    assert svc.caps.file_failures("img906", "abc123def456")
+    svc.caps.note_file("img906", "abc123def456", f"Big-Q4_K_M.gguf:{size}", None)
+    assert svc.caps.file_failures("img906", "abc123def456") == {}
+    assert svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")["ok"]
+
+
+def test_an_old_header_cache_entry_without_the_mtp_key_is_read_again(tmp_path):
+    calls = []
+    f = tmp_path / "m.gguf"
+    f.write_bytes(b"1234")
+    old = HeaderCache(tmp_path / "cache.json", lambda p: calls.append(p) or {"ok": True, "architecture": "llama", "mtp_layers": 1})
+    import json as _json
+    st = f.stat()
+    (tmp_path / "cache.json").write_text(_json.dumps({str(f): {"size": st.st_size, "mtime": st.st_mtime, "header": {"ok": True, "architecture": "llama"}}}))
+    assert search([(str(tmp_path), "config")], 1, old, {})["models"][0]["mtp_layers"] == 1 and len(calls) == 1
