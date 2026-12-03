@@ -82,7 +82,7 @@
   th { color: var(--muted); font-weight: 600; font-size: .85rem; }
   .benchform { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin-top: 12px; }
   .benchform label { display: grid; gap: 4px; } .benchform input[type="number"] { width: 7rem; }
-  #chForm .grow { flex: 1 1 18rem; min-width: 0; } #chForm .chmodel { flex-grow: 2; flex-basis: 26rem; } #chForm select { width: 100%; }
+  #chForm .grow { flex: 1 1 16rem; min-width: 0; } #chForm .chmodel { flex-grow: 2; flex-basis: 26rem; } #chForm select { width: 100%; }
   #chForm .chgroup { display: grid; gap: 4px; }
   #chForm .chpick, #chCards label { display: inline-flex; align-items: center; gap: 8px; }
   #chForm .chpick, #chCards { padding-bottom: 6px; }
@@ -155,11 +155,11 @@
         <div class="acts end"><button id="disksOpen" type="button">Models on disk</button></div></section>
     </div>
     <section class="card wide" id="chooseCard"><h2>Load any model</h2>
-      <div class="note">Pick a model found on disk, an engine image and the cards to run it on. The node checks that they fit (GPU family, memory, context, architecture) before anything starts.</div>
+      <div class="note">Pick the cards first: the engines and models that can run on them are what the lists show. If the model needs more memory, the other cards the engine can use are added for you.</div>
       <form id="chForm" class="benchform">
-        <label class="grow chmodel">Model <select id="chModel"></select></label>
-        <label class="grow">Engine <select id="chImage"></select></label>
         <div class="chgroup" role="group" aria-label="Cards to run the model on"><span>Cards</span><div id="chCards" class="acts"></div></div>
+        <label class="grow">Engine <select id="chImage"></select></label>
+        <label class="grow chmodel">Model <select id="chModel"></select></label>
         <label>Context <input id="chCtx" type="number" min="512" step="1" inputmode="numeric" placeholder="default"></label>
         <label class="chpick"><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
         <button id="chLoad" class="primary" type="submit" disabled>Load</button><button id="chRefresh" type="button">Refresh lists</button>
@@ -909,43 +909,69 @@ $("profAdd").addEventListener("click", () => $("profSteps").append(profStep(null
 $("profClose").addEventListener("click", () => $("prof").close());
 $("profForm").addEventListener("submit", profSave);
 
-// ── Load any model: a model found on disk, an engine image and the cards you choose (model_load_preview checks, model_load_start loads) ──
-const CH = { models: null, modelsSig: "", enginesSig: "", cardsSig: "", seq: 0, ok: false, may: false };
-function chCards() { const c = [...document.querySelectorAll("#chCards input:checked")].map(i => i.value); return c.includes("cpu") ? "cpu" : c.sort((a, b) => a - b).join(","); }
+// ── Load any model: pick the cards, then the engine and model that can run on them (model_load_options), check (model_load_preview), load (model_load_start) ──
+const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false };
+function chPicked() { return [...document.querySelectorAll("#chCards input:checked")].map(i => i.value); }
+function chCards() { const c = chPicked(); return c.includes("cpu") ? "cpu" : c.sort((a, b) => a - b).join(","); }
 function chArgs() {
   const a = { file: $("chModel").value, image: $("chImage").value, gpus: chCards() };
   if ($("chCtx").value) a.context = +$("chCtx").value;
   if ($("chMoe").checked) a.cpu_moe = true;
   return a;
 }
-function chSet(sel, items) { const keep = sel.value; sel.replaceChildren(...items.map(([v, t, off]) => { const o = new Option(t, v); o.disabled = !!off; return o; })); if (items.some(i => i[0] === keep)) sel.value = keep; }
-function chLoadModels() { return safe("model_search").then(r => { CH.models = r; chFill(); }); }
-function chFill() {
-  const r = CH.models, models = r && !r.__error ? r.models.filter(m => m.kind !== "mmproj") : [];
-  const sig = JSON.stringify(models.map(m => [m.path, m.header_ok]));
-  if (sig === CH.modelsSig) return; CH.modelsSig = sig;
-  chSet($("chModel"), models.length ? models.map(m => [m.path, m.file + " · " + (m.header_ok ? [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ") : "not a readable GGUF"), !m.header_ok]) : [["", r && r.__error ? "Could not read: " + r.__error : "No model found", true]]);
+function chSet(sel, items, none) { const keep = sel.value; sel.replaceChildren(...(items.length ? items : [[ "", none, true ]]).map(([v, t, off]) => { const o = new Option(t, v); o.disabled = !!off; return o; })); if (items.some(i => i[0] === keep)) sel.value = keep; sel.disabled = !items.length; }
+async function chOptions(suggest) {
+  const seq = ++CH.optSeq, g = chCards();
+  const r = await safe("model_load_options", g ? { gpus: g } : {});
+  if (seq !== CH.optSeq) return;                                           // an older answer arriving late
+  CH.opts = r; chRender(suggest);
+}
+function chRender(suggest) {
+  const r = CH.opts, g = chCards();
+  if (!r || r.__error) { chSet($("chImage"), [], "Could not read: " + ((r && r.__error) || "no answer")); chSet($("chModel"), [], "Could not read: " + ((r && r.__error) || "no answer")); return chCheck(); }
+  const fam = k => (r.cards.find(c => c.card === k) || {}).family, picked = chPicked().filter(k => k !== "cpu"), family = picked.map(fam).find(Boolean);
+  document.querySelectorAll("#chCards input").forEach(i => {              // a card of another GPU family cannot share a model with the ones picked
+    const other = i.value !== "cpu" && !i.checked && family && fam(i.value) && fam(i.value) !== family;
+    i.disabled = !!other; i.parentElement.title = other ? "Another GPU family (" + fam(i.value) + "): it cannot share a model with the cards picked" : "";
+  });
+  const images = r.images.filter(i => i.usable !== false);
+  chSet($("chImage"), g ? images.map(i => [i.image, i.image + (i.scanned ? " · " + [i.backend, (i.targets || []).join(" ")].filter(Boolean).join(" ") : " · not looked into yet")]) : [], g ? "No engine here can run on these cards" : "Pick a card first");
+  const img = r.images.find(i => i.image === $("chImage").value), vram = k => (r.cards.find(c => c.card === k) || {}).vram_bytes || 0;
+  const reach = picked.concat(img ? img.also : []).reduce((n, k) => n + vram(k), 0);       // what the cards picked and the ones this engine could add hold together
+  const models = r.models.filter(m => m.header_ok && (!reach || m.size_bytes <= reach * 0.98));
+  chSet($("chModel"), g ? models.map(m => [m.path, m.file + " · " + [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ") + (m.fits === false ? " · needs more cards" : "")]) : [], g ? "No model fits these cards" : "Pick a card first");
+  if (suggest && g && g !== "cpu") return chGrow(r);
   chCheck();
 }
-function showChooser(info, engines) {
+function chGrow(r) {                                                       // a model too big for the cards picked: add the other cards this engine can run, one at a time, until it fits
+  const img = r.images.find(i => i.image === $("chImage").value), all = r.models.find(x => x.path === $("chModel").value);
+  if (!img || !all) return chCheck();
+  const picked = chPicked(), vram = k => (r.cards.find(c => c.card === k) || {}).vram_bytes || 0;
+  const have = picked.reduce((n, k) => n + vram(k), 0);
+  if (all.size_bytes <= have * 0.98 || !img.also.length) return chCheck();
+  let sum = have; const add = [];
+  for (const k of img.also) { if (sum >= all.size_bytes / 0.98) break; add.push(k); sum += vram(k); }
+  if (!add.length) return chCheck();
+  document.querySelectorAll("#chCards input").forEach(i => { if (add.includes(i.value)) i.checked = true; });
+  ctlNote("Added " + add.map(k => "GPU " + k).join(", ") + ": the model needs more than the cards you picked (" + all.size_gb + " GB), and this engine can use them.", false, "chMsg");
+  chOptions(false);
+}
+function showChooser(info) {
   CH.may = !!(info.ui_control && info.mode === "operational");
-  const list = Array.isArray(engines) ? engines.filter(e => e.present !== false) : [];
-  const esig = JSON.stringify(list.map(e => [e.image, e.scanned, e.targets]));
-  if (esig !== CH.enginesSig) { CH.enginesSig = esig; chSet($("chImage"), list.length ? list.map(e => [e.image, e.image + (e.scanned ? " · " + [e.backend, (e.targets || []).join(" ")].filter(Boolean).join(" ") : " · not looked into yet")]) : [["", "No image on this machine", true]]); chCheck(); }
   const cards = (PROF.cards || []).map(g => String(g.card)), csig = cards.join(",");
   if (csig !== CH.cardsSig) {
     CH.cardsSig = csig;
     const box = $("chCards"), mk = (v, t) => { const l = el("label", "", t), i = document.createElement("input"); i.type = "checkbox"; i.value = v; l.prepend(i); return l; };
     box.replaceChildren(...cards.map(c => mk(c, "GPU " + c)), mk("cpu", "CPU"));
-    box.onchange = ev => { if (ev.target.value === "cpu" && ev.target.checked) box.querySelectorAll("input").forEach(i => { if (i !== ev.target) i.checked = false; }); else if (ev.target.checked) box.querySelector("input[value=cpu]").checked = false; chCheck(); };
+    box.onchange = ev => { if (ev.target.value === "cpu" && ev.target.checked) box.querySelectorAll("input").forEach(i => { if (i !== ev.target) i.checked = false; }); else if (ev.target.checked) box.querySelector("input[value=cpu]").checked = false; ctlNote("", false, "chMsg"); chOptions(ev.target.checked); };
+    chOptions(false);
   }
   $("chLoad").disabled = !(CH.ok && CH.may) || CTL.working;
-  if (!CH.models) chLoadModels();
 }
 async function chCheck() {
   const seq = ++CH.seq, out = $("chOut"), a = chArgs();
   CH.ok = false; $("chLoad").disabled = true;
-  if (!a.file || !a.image || !a.gpus) return fill(out, el("div", "none", "Choose a model, an engine and at least one card."));
+  if (!a.file || !a.image || !a.gpus) return fill(out, el("div", "none", "Choose at least one card, an engine and a model."));
   fill(out, el("div", "none", "Checking..."));
   const p = { file: a.file, image: a.image, gpus: a.gpus };
   if (a.context) p.context = a.context;
@@ -962,8 +988,10 @@ async function chCheck() {
   fill(out, ...kids);
   CH.ok = !!r.ok; $("chLoad").disabled = !(CH.ok && CH.may) || CTL.working;
 }
-["chModel", "chImage", "chCtx", "chMoe"].forEach(id => $(id).addEventListener("change", chCheck));
-$("chRefresh").addEventListener("click", () => { CH.modelsSig = ""; CH.models = null; chLoadModels(); });
+$("chImage").addEventListener("change", () => CH.opts && !CH.opts.__error ? chRender(true) : chCheck());      // another engine can reach other cards and other models
+$("chModel").addEventListener("change", () => CH.opts && !CH.opts.__error && chCards() && chCards() !== "cpu" ? chGrow(CH.opts) : chCheck());
+["chCtx", "chMoe"].forEach(id => $(id).addEventListener("change", chCheck));
+$("chRefresh").addEventListener("click", () => chOptions(false));
 $("chForm").addEventListener("submit", ev => {
   ev.preventDefault();
   const a = chArgs();

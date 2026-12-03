@@ -614,6 +614,11 @@ class NodeService:
         roots += [(f, "config") for f in self.config.model_folders if f not in {r for r, _ in roots}]
         return modelsearch.search(roots, self.config.model_search_depth, self.headers, used)
 
+    def _adhoc_image_allowed(self, image: str) -> bool:
+        """An image the owner listed (a preset, recipe_images, engine_paths or one the node registered), or any image when engine_scan_unlisted is on."""
+        listed = {i for p in self.presets.values() for i in engines_mod.images_of(p)} | set(self.config.recipe_images) | set(self.launcher.engines.all()) | set(self.config.engine_paths)
+        return image in listed or self.config.engine_scan_unlisted
+
     # ── choosing an engine and a model: look first, then load ────────────────────────────────────
     def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None) -> dict:
         """Everything model_load_preview shows and model_load_start checks: the model (one model_search found), the engine image, the cards, what the image can run on them,
@@ -636,8 +641,7 @@ class NodeService:
         local = engines_mod.local_images(self.executor)
         if image not in local:
             raise ActionFailed(f"image '{image}' is not on this machine (docker pull or build it first); images here: {', '.join(sorted(local)) or 'none'}")
-        listed = {i for p in self.presets.values() for i in engines_mod.images_of(p)} | set(self.config.recipe_images) | set(self.launcher.engines.all()) | set(self.config.engine_paths)
-        if image not in listed and not self.config.engine_scan_unlisted:
+        if not self._adhoc_image_allowed(image):
             raise PermissionDenied(f"image '{image}' is not one the owner listed (used by a preset, recipe_images or engine_paths); set engine_scan_unlisted: true in config.yaml to allow any image")
         try:
             cards = self.launcher._cards(gpus)
@@ -713,6 +717,48 @@ class NodeService:
         out.pop("_preset")
         out["command"] = list(plan.argv)
         return out
+
+    @action(Level.READ)
+    def model_load_options(self, gpus: str = "") -> dict:
+        """What can be loaded on the cards you pick: use it to fill the choices of a loader. `cards` lists every configured card with its GPU `family` and `vram_bytes`. With `gpus` (one card
+        '1', several '1,2', 'both' or 'cpu'; empty = nothing picked yet) `images` lists the engine images on this machine the owner allows (as `model_load_preview` does), each with `usable`
+        (true: its engine was built for those cards; false: it was not, `why` says so; null: the image was never looked into, so unknown) and `also`, the other cards the same engine can run
+        (same backend and GPU family), which is where a model too big for one card can grow. `models` lists what `model_search` finds (without projectors) with `fits`: false when the file is
+        larger than the picked cards' video memory together (null when that is not known). Nothing runs and nothing is looked into: an image shows `usable: null` until `image_engine_register` or
+        a load has looked inside it."""
+        if self._win:
+            raise ActionFailed("loading models is not available on Windows yet")
+        try:
+            picked = self.launcher._cards(gpus) if gpus else ()
+            backend = self.config.backend_of(picked) if picked else None
+        except (BadRequest, ConfigError) as e:
+            raise BadArguments(str(e)) from None
+        info = gpuarch.cards(self.config.gpus, self._sys)
+        cards = [{"card": k, "family": v["family"], "vram_bytes": v["vram_bytes"], "backend": self.config.spec_for(k).backend} for k, v in sorted(info.items(), key=lambda kv: int(kv[0]))]
+        local = engines_mod.local_images(self.executor)
+        images = []
+        for image in sorted(local):
+            if not self._adhoc_image_allowed(image):
+                continue
+            caps = self.caps.get(image, local[image])
+            row = {"image": image, "scanned": bool(caps), "backend": caps and caps["backend"], "targets": caps and caps["targets"], "usable": None, "why": None, "also": []}
+            if caps and picked:
+                wanted = {"nvidia": "cuda"}.get(backend, backend)
+                if caps["backend"] != wanted:
+                    row["usable"], row["why"] = False, f"built for {caps['backend']}, the cards are {wanted}"
+                elif backend == "rocm" and caps["targets"]:
+                    bad = [k for k in picked if info.get(k, {}).get("family") not in (None, *caps["targets"])]
+                    row["usable"] = not bad
+                    row["why"] = f"built for {', '.join(caps['targets'])}, card {bad[0]} is {info[bad[0]]['family']}" if bad else None
+                else:
+                    row["usable"] = True
+                if row["usable"]:
+                    row["also"] = [c["card"] for c in cards if c["card"] not in picked and c["backend"] == backend and (backend != "rocm" or not caps["targets"] or c["family"] in caps["targets"])]
+            images.append(row)
+        total = [info[k]["vram_bytes"] for k in picked if k in info] if picked and backend != "cpu" else []
+        capacity = sum(total) if total and all(total) else None
+        models = [{**m, "fits": None if capacity is None else m["size_bytes"] <= capacity * 0.98} for m in self.model_search()["models"] if m["kind"] != "mmproj"]
+        return {"gpus": gpus, "cards": cards, "images": images, "models": models, "vram_bytes": capacity}
 
     @action(Level.PRESET)
     def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:

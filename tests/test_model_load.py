@@ -250,3 +250,55 @@ def test_a_model_that_outlived_the_node_restart_can_still_be_stopped(make_servic
     assert not docker.running
     with pytest.raises(Exception, match="unknown preset"):
         svc.dispatch("preset_stop", {"preset": "adhoc-never-existed"}, "test")
+
+
+# ── what can be loaded on the cards picked ─────────────────────────────────────────────
+def options_service(make_service, machine, tmp_path):
+    build_sys(machine / "sys", {"renderD130": ("0000:46:00.0", 90006, 16 * GB)})
+    docker = ScanDocker({"img906": SCAN_ROCM_906, "img1030": SCAN_ROCM_1030, "never": SCAN_ROCM_906})
+    svc = make_service(docker, engine_scan_unlisted=True, gpus={**GPUS3})
+    for image, caps in (("img906", {"backend": "rocm", "targets": ["gfx906"], "version": None}), ("img1030", {"backend": "rocm", "targets": ["gfx1030"], "version": None})):
+        svc.caps.set(image, "abc123def456", "/app/llama-server", caps)
+    return svc
+
+
+def test_options_without_a_card_list_everything_and_judge_nothing(make_service, machine, tmp_path):
+    svc = options_service(make_service, machine, tmp_path)
+    model(tmp_path)
+    r = svc.dispatch("model_load_options", {}, "test")
+    assert [c["card"] for c in r["cards"]] == ["0", "1", "2"] and r["cards"][1]["family"] == "gfx906"
+    assert {i["image"]: i["usable"] for i in r["images"]} == {"img906": None, "img1030": None, "never": None}
+    assert r["models"][0]["fits"] is None and r["vram_bytes"] is None
+
+
+def test_options_show_what_can_run_on_the_card_and_where_it_can_grow(make_service, machine, tmp_path):
+    svc = options_service(make_service, machine, tmp_path)
+    model(tmp_path)
+    r = svc.dispatch("model_load_options", {"gpus": "1"}, "test")
+    by = {i["image"]: i for i in r["images"]}
+    assert by["img906"]["usable"] is True and by["img906"]["also"] == ["2"]            # the other MI50, not the RX 6800
+    assert by["img1030"]["usable"] is False and "gfx1030" in by["img1030"]["why"] and by["img1030"]["also"] == []
+    assert by["never"]["usable"] is None                                                # never looked into: unknown, not refused
+    assert svc.dispatch("model_load_options", {"gpus": "0"}, "test")["images"][1]["also"] == []
+
+
+def test_options_mark_a_model_too_big_for_the_picked_cards(make_service, machine, tmp_path):
+    svc = options_service(make_service, machine, tmp_path)
+    big = model(tmp_path, "Big-Q4_K_M.gguf")
+    os.truncate(big, 20 * GB)
+    one = svc.dispatch("model_load_options", {"gpus": "1"}, "test")
+    two = svc.dispatch("model_load_options", {"gpus": "1,2"}, "test")
+    assert one["models"][0]["fits"] is False and one["vram_bytes"] == 16 * GB
+    assert two["models"][0]["fits"] is True and two["vram_bytes"] == 32 * GB
+
+
+def test_options_refuse_a_bad_card_choice(make_service, machine, tmp_path):
+    svc = options_service(make_service, machine, tmp_path)
+    for bad in ("7", "1,1"):
+        with pytest.raises(Exception, match="gpu"):
+            svc.dispatch("model_load_options", {"gpus": bad}, "test")
+
+
+def test_options_hide_images_the_owner_did_not_allow(make_service, machine, tmp_path):
+    svc = make_service(ScanDocker({"img906": SCAN_ROCM_906}))
+    assert svc.dispatch("model_load_options", {}, "test")["images"] == []
