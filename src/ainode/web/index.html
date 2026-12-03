@@ -82,6 +82,11 @@
   th { color: var(--muted); font-weight: 600; font-size: .85rem; }
   .benchform { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin-top: 12px; }
   .benchform label { display: grid; gap: 4px; } .benchform input[type="number"] { width: 7rem; }
+  #chForm .grow { flex: 1 1 18rem; min-width: 0; } #chForm .chmodel { flex-grow: 2; flex-basis: 26rem; } #chForm select { width: 100%; }
+  #chForm .chgroup { display: grid; gap: 4px; }
+  #chForm .chpick, #chCards label { display: inline-flex; align-items: center; gap: 8px; }
+  #chForm .chpick, #chCards { padding-bottom: 6px; }
+  #chOut pre { white-space: pre-wrap; }
   #shellRisks { white-space: pre-wrap; }
   .rec { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
   .rec .head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
@@ -152,13 +157,12 @@
     <section class="card wide" id="chooseCard"><h2>Load any model</h2>
       <div class="note">Pick a model found on disk, an engine image and the cards to run it on. The node checks that they fit (GPU family, memory, context, architecture) before anything starts.</div>
       <form id="chForm" class="benchform">
-        <label>Model <select id="chModel"></select></label>
-        <label>Engine <select id="chImage"></select></label>
+        <label class="grow chmodel">Model <select id="chModel"></select></label>
+        <label class="grow">Engine <select id="chImage"></select></label>
+        <div class="chgroup" role="group" aria-label="Cards to run the model on"><span>Cards</span><div id="chCards" class="acts"></div></div>
         <label>Context <input id="chCtx" type="number" min="512" step="1" inputmode="numeric" placeholder="default"></label>
-        <label><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
-        <fieldset class="cards"><legend>Cards</legend><span id="chCards"></span></fieldset>
-        <button id="chLoad" class="primary" type="submit" disabled>Load</button>
-        <button id="chRefresh" type="button">Refresh lists</button>
+        <label class="chpick"><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
+        <button id="chLoad" class="primary" type="submit" disabled>Load</button><button id="chRefresh" type="button">Refresh lists</button>
       </form>
       <div id="chOut" aria-live="polite"></div>
       <div id="chMsg" class="note" role="status" aria-live="polite"></div>
@@ -920,18 +924,18 @@ function chFill() {
   const r = CH.models, models = r && !r.__error ? r.models.filter(m => m.kind !== "mmproj") : [];
   const sig = JSON.stringify(models.map(m => [m.path, m.header_ok]));
   if (sig === CH.modelsSig) return; CH.modelsSig = sig;
-  chSet($("chModel"), models.length ? models.map(m => [m.path, m.file + " · " + (m.header_ok ? [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ") : "not a readable GGUF"), !m.header_ok]) : [["", r && r.__error ? "could not read: " + r.__error : "no model found", true]]);
+  chSet($("chModel"), models.length ? models.map(m => [m.path, m.file + " · " + (m.header_ok ? [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ") : "not a readable GGUF"), !m.header_ok]) : [["", r && r.__error ? "Could not read: " + r.__error : "No model found", true]]);
   chCheck();
 }
 function showChooser(info, engines) {
   CH.may = !!(info.ui_control && info.mode === "operational");
   const list = Array.isArray(engines) ? engines.filter(e => e.present !== false) : [];
   const esig = JSON.stringify(list.map(e => [e.image, e.scanned, e.targets]));
-  if (esig !== CH.enginesSig) { CH.enginesSig = esig; chSet($("chImage"), list.length ? list.map(e => [e.image, e.image + (e.scanned ? " · " + [e.backend, (e.targets || []).join(" ")].filter(Boolean).join(" ") : " · not looked into yet")]) : [["", "no image on this machine", true]]); chCheck(); }
+  if (esig !== CH.enginesSig) { CH.enginesSig = esig; chSet($("chImage"), list.length ? list.map(e => [e.image, e.image + (e.scanned ? " · " + [e.backend, (e.targets || []).join(" ")].filter(Boolean).join(" ") : " · not looked into yet")]) : [["", "No image on this machine", true]]); chCheck(); }
   const cards = (PROF.cards || []).map(g => String(g.card)), csig = cards.join(",");
   if (csig !== CH.cardsSig) {
     CH.cardsSig = csig;
-    const box = $("chCards"), mk = (v, t) => { const l = el("label", "", " " + t), i = document.createElement("input"); i.type = "checkbox"; i.value = v; l.prepend(i); return l; };
+    const box = $("chCards"), mk = (v, t) => { const l = el("label", "", t), i = document.createElement("input"); i.type = "checkbox"; i.value = v; l.prepend(i); return l; };
     box.replaceChildren(...cards.map(c => mk(c, "GPU " + c)), mk("cpu", "CPU"));
     box.onchange = ev => { if (ev.target.value === "cpu" && ev.target.checked) box.querySelectorAll("input").forEach(i => { if (i !== ev.target) i.checked = false; }); else if (ev.target.checked) box.querySelector("input[value=cpu]").checked = false; chCheck(); };
   }
@@ -948,12 +952,13 @@ async function chCheck() {
   if (a.cpu_moe) p.cpu_moe = "true";
   const r = await safe("model_load_preview", p);
   if (seq !== CH.seq) return;                                              // an older answer arriving late
-  if (r.__error) { const n = el("div", "note", r.__error); n.style.color = "var(--crit)"; return fill(out, n); }
+  const line = (text, color) => { const n = el("div", "note", text); if (color) n.style.color = color; return n; };
+  if (r.__error) return fill(out, line(r.__error, "var(--crit)"));
   const kids = [];
-  r.errors.forEach(t => { const n = el("div", "note", "Will not work: " + t); n.style.color = "var(--crit)"; kids.push(n); });
-  r.warnings.forEach(t => { const n = el("div", "note", t); n.style.color = "var(--warn)"; kids.push(n); });
+  r.errors.forEach(t => kids.push(line("Will not work: " + t, "var(--crit)")));
+  r.warnings.forEach(t => kids.push(line(t, "var(--warn)")));
   if (r.ok) kids.unshift(el("div", "note", "Fits: " + [r.cards.map(c => "GPU " + c + (r.families[c] ? " (" + r.families[c] + ")" : "")).join(", "), "context " + r.context, "port " + r.port].join(" · ")));
-  const cmd = el("pre", "", r.command.join(" ")); cmd.style.whiteSpace = "pre-wrap"; kids.push(cmd);
+  kids.push(el("pre", "", r.command.join(" ")));
   fill(out, ...kids);
   CH.ok = !!r.ok; $("chLoad").disabled = !(CH.ok && CH.may) || CTL.working;
 }
