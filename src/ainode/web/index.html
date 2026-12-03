@@ -922,7 +922,7 @@ function showEngines(info, list) {
     const r = el("div", "row"), users = e.used_by.length ? " · used by " + e.used_by.join(", ") : "";
     const what = e.scanned ? [e.backend, (e.targets || []).join(" "), e.version].filter(Boolean).join(" · ") : (e.present === false ? "" : "not looked into yet");
     r.append(el("span", "label", e.image), el("span", "val", (e.engine || "engine unknown") + " · " + e.source + users + (e.listed ? "" : " · no preset uses it") + (e.present === false ? " · not on this machine" : "") + (what ? " · " + what : "")));
-    if (e.engine === null || e.source === "default") {
+    if (e.present !== false) {
       const f = el("button", "", e.scanned ? "Look again" : "Find the engine"); f.disabled = !may;
       f.addEventListener("click", () => ctlRun("Find the engine in " + e.image, "Look for llama-server inside " + e.image + "? The node starts the image for an instant, with no network and no GPU; nothing is downloaded.", "image_engine_register", { image: e.image }, "engMsg"));
       r.append(f);

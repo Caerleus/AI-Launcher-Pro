@@ -201,7 +201,19 @@ def test_register_refuses_what_config_yaml_already_says(make_service, tmp_path):
     use_image(tmp_path, "pub", PUBLIC)
     svc = make_service(docker_with({PUBLIC: {"/app/llama-server"}}), engine_paths={PUBLIC: "/app/llama-server"})
     with pytest.raises(ActionFailed, match="engine_paths in config.yaml"):
-        register(svc, PUBLIC)
+        register(svc, PUBLIC, "/opt/other/llama-server")
+
+
+def test_an_engine_named_in_config_is_looked_at_but_not_registered(make_service, tmp_path):
+    use_image(tmp_path, "pub", PUBLIC)
+    ex = docker_scanning({PUBLIC: {"/app/llama-server"}})
+    ex.images = {PUBLIC}
+    svc = make_service(ex, engine_paths={PUBLIC: "/app/llama-server"})
+    out = register(svc, PUBLIC)
+    assert out["source"] == "config" and out["registered"] is False and out["caps"]["targets"] == ["gfx906"]
+    assert svc.launcher.engines.all() == {}                                      # engines.json is left alone
+    row = next(r for r in svc.dispatch("image_engines", {}, "test") if r["image"] == PUBLIC)
+    assert row["source"] == "config" and row["scanned"] and row["backend"] == "rocm"
 
 
 @pytest.mark.parametrize("path", ["/bin/sh", "/usr/bin/python3", "relative/llama-server", "/app/../llama-server", "/app/llama server", "/app/llama-server/", "/app/;rm-server"])

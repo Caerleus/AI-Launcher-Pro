@@ -733,7 +733,7 @@ class NodeService:
         (the node's own default, /app/llama-server, /app/build/bin/llama-server, /usr/local/bin/llama-server); with `path` it checks that exact file.
         It starts the image for an instant with its entrypoint replaced by `test -x`, with no network, no GPU and no model, and never downloads anything.
         Only an image that a preset uses (or recipe_images lists) is accepted, the image must already be on this machine, and the file name must say `server`.
-        `engine_paths` in config.yaml wins and is refused here. Takes effect at the next load; running models are not touched."""
+        `engine_paths` in config.yaml wins: for such an image nothing is registered, the engine it names is only looked at (a different `path` is refused). Takes effect at the next load; running models are not touched."""
         if self._win:
             raise ActionFailed("images and engines are not available on Windows yet")
         known = {i for p in self.presets.values() for i in engines_mod.images_of(p)} | set(self.config.recipe_images)
@@ -741,7 +741,10 @@ class NodeService:
             raise PermissionDenied(f"image '{image}' is not one the owner listed: it is used by no preset and is not in recipe_images; "
                                    f"add a preset that uses it first, or set engine_scan_unlisted: true in config.yaml (images: {', '.join(sorted(known)) or 'none'})")
         if image in self.config.engine_paths:
-            raise ActionFailed(f"engine_paths in config.yaml already says where '{image}' keeps its engine ({self.config.engine_paths[image]}); that wins, edit it there")
+            configured = self.config.engine_paths[image]
+            if path is not None and path != configured:
+                raise ActionFailed(f"engine_paths in config.yaml already says where '{image}' keeps its engine ({configured}); that wins, edit it there")
+            return self._scan_configured(image, configured)             # no path given: nothing is registered, the engine is only looked at
         if path is not None and not (engine_path_ok(path) and engines_mod.looks_like_a_server(path)):
             raise BadArguments("path must be the absolute path of the engine inside the image, plain characters and no '..', "
                                "with a file name that says server, for example /app/llama-server")
@@ -765,6 +768,22 @@ class NodeService:
         before = self.launcher.engines.set(image, found)
         return {"image": image, "engine": found, "source": "registered", "registered": True, "checked": True, "previous": before, "caps": caps, "caps_note": caps_note or None,
                 "note": "the next load of a preset that uses this image runs it; running models are not touched. Undo: image_engine_forget"}
+
+    def _scan_configured(self, image: str, engine: str) -> dict:
+        """An image whose engine config.yaml names: look at what it can run, change nothing else (engines.json is not touched)."""
+        problem = self.launcher.image_problem(image)
+        if problem:
+            raise ActionFailed(problem + ". Nothing was changed.")
+        found, why = engines_mod.detect(self.executor, image, (engine,))
+        if why:
+            raise ActionFailed(f"could not look inside '{image}': {why}. Nothing was changed.")
+        if found is None:
+            raise ActionFailed(f"engine_paths in config.yaml says '{engine}' for '{image}', but there is no such file inside it. Nothing was changed.")
+        caps, caps_note = engines_mod.scan(self.executor, image, engine)
+        if caps:
+            self.caps.set(image, engines_mod.local_images(self.executor).get(image, ""), engine, caps)
+        return {"image": image, "engine": engine, "source": "config", "registered": False, "checked": True, "caps": caps, "caps_note": caps_note or None,
+                "note": "engine_paths in config.yaml decides where the engine is; only what it can run was looked at"}
 
     @action(Level.PRESET)
     def image_engine_forget(self, image: str) -> dict:
