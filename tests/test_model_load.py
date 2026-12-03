@@ -44,7 +44,7 @@ class ScanDocker(FakeDocker):
 
     def __init__(self, scans, **kw):
         super().__init__(**kw)
-        self.scans, self.log = scans, "loading..."
+        self.scans, self.log, self.exited = scans, "loading...", False
         self.images = set(scans)
 
     def docker(self, argv):
@@ -54,6 +54,8 @@ class ScanDocker(FakeDocker):
             return ok(a, self.scans[image])
         if a[:2] == ["docker", "logs"]:
             return ok(a, self.log)
+        if a[:2] == ["docker", "inspect"] and "{{.State.Status}}" in a:
+            return ok(a, "exited\n" if self.exited else "running\n")
         return super().docker(argv)
 
 
@@ -221,3 +223,19 @@ def test_the_adhoc_settings_are_checked(tmp_path):
             load_config(write_config(tmp_path, **{key: value}))
     cfg = load_config(write_config(tmp_path))
     assert (cfg.adhoc_port_start, cfg.adhoc_context, cfg.adhoc_cache_type) == (8200, 8192, "q8_0")
+
+
+def test_a_container_that_exits_fails_the_load_at_once_with_its_log(make_service, machine, tmp_path):
+    docker = ScanDocker({"img906": SCAN_ROCM_906})
+    docker.log, docker.exited = "error: unknown model architecture: 'flint'", True
+    svc = make_service(docker, engine_scan_unlisted=True, health=lambda h, p: False)
+    started = svc.dispatch("model_load_start", {"file": model(tmp_path, arch="flint"), "image": "img906", "gpus": "1"}, "test")
+    r = wait(svc, started["job_id"])
+    assert r["state"] == "failed" and "stopped on its own" in r["error"] and "unknown model architecture" in r["error"]
+
+
+def test_a_container_that_is_just_slow_is_reported_as_not_ready(make_service, machine, tmp_path):
+    docker = ScanDocker({"img906": SCAN_ROCM_906})
+    svc = make_service(docker, engine_scan_unlisted=True, health=lambda h, p: False)
+    started = svc.dispatch("model_load_start", {"file": model(tmp_path), "image": "img906", "gpus": "1"}, "test")
+    assert "was not ready after" in wait(svc, started["job_id"])["error"]

@@ -243,6 +243,11 @@ class Launcher:
             raise ImageUnavailable("; ".join(problems) + ". Nothing was changed.")
 
     # ── what is running ─────────────────────────────────────────────────────────────────────────
+    def _exited(self, container: str) -> bool:
+        """True when docker says the container is no longer running (it exited or died); anything else, including docker not answering, is False."""
+        r = self.executor.run(["docker", "inspect", "--format", "{{.State.Status}}", container])
+        return r.ok and r.stdout.strip() in ("exited", "dead")
+
     def containers(self, running_only: bool = False) -> list[ContainerInfo]:
         flags = [] if running_only else ["-a"]
         r = self.executor.run(["docker", "ps", *flags, "--filter", f"name=^{self.config.container_prefix}", "--format", "{{.Names}}"])
@@ -335,8 +340,12 @@ class Launcher:
         host = self._probe_host()
         interval = self.config.health_interval_seconds
         steps = max(1, round(self.config.load_timeout_seconds / interval)) if interval else 1
+        gave_up = False
         for n in range(1, steps + 1):
             self._sleep(interval)
+            if self._exited(plan.container):                               # the engine gave up (unknown architecture, no memory ...): no reason to wait for /health
+                gave_up = True
+                break
             if self._health(host, plan.host_port):
                 return {"ready": True, "preset": plan.preset_id, "gpu": plan.gpu, "port": plan.host_port,
                         "context": plan.context, "container": plan.container, "stopped": freed,
@@ -344,7 +353,7 @@ class Launcher:
                         "seconds": round(n * interval, 1)}
         logs = self.executor.run(["docker", "logs", "--tail", "15", plan.container])
         self.executor.run(["docker", "rm", "-f", plan.container])          # never leave a half-started container behind
-        raise LaunchError(f"{plan.preset_id} was not ready after {self.config.load_timeout_seconds}s and was removed. "
+        raise LaunchError(f"{plan.preset_id} {'stopped on its own' if gave_up else 'was not ready after ' + str(self.config.load_timeout_seconds) + 's'} and was removed. "
                           f"Last log lines:\n{(logs.stdout + logs.stderr).strip()}")
 
     def stop(self, preset_id: str) -> dict:
