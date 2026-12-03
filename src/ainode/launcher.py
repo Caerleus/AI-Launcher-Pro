@@ -356,9 +356,14 @@ class Launcher:
         raise LaunchError(f"{plan.preset_id} {'stopped on its own' if gave_up else 'was not ready after ' + str(self.config.load_timeout_seconds) + 's'} and was removed. "
                           f"Last log lines:\n{(logs.stdout + logs.stderr).strip()}")
 
+    def _require_known(self, preset_id: str) -> None:
+        """A preset the node knows, or a container of its own that outlived it (a model loaded with model_load_start before a restart: its preset lived in memory)."""
+        if preset_id in self.presets or any(c.preset == preset_id for c in self.containers()):
+            return
+        raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+
     def stop(self, preset_id: str) -> dict:
-        if preset_id not in self.presets:
-            raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+        self._require_known(preset_id)
         if not self._lock.acquire(blocking=False):
             raise Busy("another load or stop is in progress")
         try:
@@ -391,7 +396,6 @@ class Launcher:
         return names
 
     def logs(self, preset_id: str, lines: int = 40) -> dict:
-        if preset_id not in self.presets:
-            raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+        self._require_known(preset_id)
         r = self.executor.run(["docker", "logs", "--tail", str(max(1, min(lines, 500))), self.name_of(preset_id)])
         return {"preset": preset_id, "log": (r.stdout + r.stderr).strip()}

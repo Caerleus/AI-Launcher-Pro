@@ -239,3 +239,14 @@ def test_a_container_that_is_just_slow_is_reported_as_not_ready(make_service, ma
     svc = make_service(docker, engine_scan_unlisted=True, health=lambda h, p: False)
     started = svc.dispatch("model_load_start", {"file": model(tmp_path), "image": "img906", "gpus": "1"}, "test")
     assert "was not ready after" in wait(svc, started["job_id"])["error"]
+
+
+def test_a_model_that_outlived_the_node_restart_can_still_be_stopped(make_service, machine):
+    docker = ScanDocker({})
+    docker.running["ainode-adhoc-old-model"] = "/dev/dri/renderD129 "              # loaded before the node restarted: its preset is gone
+    svc = make_service(docker)
+    assert "adhoc-old-model" not in svc.presets
+    assert svc.dispatch("preset_stop", {"preset": "adhoc-old-model"}, "test")["stopped"] == "ainode-adhoc-old-model"
+    assert not docker.running
+    with pytest.raises(Exception, match="unknown preset"):
+        svc.dispatch("preset_stop", {"preset": "adhoc-never-existed"}, "test")
