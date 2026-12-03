@@ -62,7 +62,7 @@ def test_when_off_a_trusted_browser_cannot_post_and_the_token_is_told_why(client
 
 # ── what it may do ────────────────────────────────────────────────────────────────────────────────
 def test_the_page_may_only_load_stop_run_the_speed_test_power_the_node_set_image_engines_switch_the_shell_hash_models_and_recipes():
-    assert UI_ACTIONS == ("preset_load_start", "preset_stop", "profile_load_start", "profile_stop", "profile_save", "profile_trash", "node_benchmark_start",
+    assert UI_ACTIONS == ("preset_load_start", "model_load_start", "preset_stop", "profile_load_start", "profile_stop", "profile_save", "profile_trash", "node_benchmark_start",
                           "node_shutdown", "node_shutdown_cancel", "node_suspend", "node_wake", "image_engine_register", "image_engine_forget", "hardware_update", "shell_off", "shell_on", "model_checksum", "recipe_plan", "recipe_apply", "network_checks_set")
 
 

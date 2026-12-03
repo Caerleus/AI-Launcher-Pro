@@ -5,10 +5,7 @@ from pathlib import Path
 PAGE = Path(__file__).resolve().parents[1] / "src" / "ainode" / "web" / "index.html"
 
 # Actions the page does not name yet, with the group that adds them.
-TO_BUILD: dict[str, str] = {
-    "model_load_preview": "2d: the engine and model card",
-    "model_load_start": "2d: the engine and model card (and UI_ACTIONS, once the page names it)",
-}
+TO_BUILD: dict[str, str] = {}                  # nothing left to build: every action the page should have, it has
 
 # Actions the page deliberately does not have, with the reason (docs/ui-parity.md, shell row).
 EXCEPTIONS = {

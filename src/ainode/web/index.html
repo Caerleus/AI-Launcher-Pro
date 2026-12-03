@@ -149,6 +149,20 @@
       <section class="card"><h2>Models running</h2><div id="models"></div>
         <div class="acts end"><button id="disksOpen" type="button">Models on disk</button></div></section>
     </div>
+    <section class="card wide" id="chooseCard"><h2>Load any model</h2>
+      <div class="note">Pick a model found on disk, an engine image and the cards to run it on. The node checks that they fit (GPU family, memory, context, architecture) before anything starts.</div>
+      <form id="chForm" class="benchform">
+        <label>Model <select id="chModel"></select></label>
+        <label>Engine <select id="chImage"></select></label>
+        <label>Context <input id="chCtx" type="number" min="512" step="1" inputmode="numeric" placeholder="default"></label>
+        <label><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
+        <fieldset class="cards"><legend>Cards</legend><span id="chCards"></span></fieldset>
+        <button id="chLoad" class="primary" type="submit" disabled>Load</button>
+        <button id="chRefresh" type="button">Refresh lists</button>
+      </form>
+      <div id="chOut" aria-live="polite"></div>
+      <div id="chMsg" class="note" role="status" aria-live="polite"></div>
+    </section>
     <section class="card"><h2>Temperatures and fans</h2><div id="sensors"></div></section>
     <section class="card"><h2>CPU and memory</h2><div id="cpu"></div></section>
     <section class="card"><h2>Disks</h2><div id="disks"></div></section>
@@ -584,7 +598,15 @@ function ctlSlot(key, title, sub, running, allowed, may) {
   const here = running.filter(c => c.state === "running"), other = running.filter(c => c.state !== "running");
   head.append(here.length ? el("span", "tag ok", "running " + here.map(c => c.preset + (c.port ? " :" + c.port : "")).join(", ")) : el("span", "tag", other.length ? other.map(c => c.preset + " " + c.state).join(", ") : "free"));
   slot.append(head);
-  if (!allowed.length) { slot.append(el("div", "none", "No preset is set up for this card.")); return slot; }
+  if (!allowed.length) {
+    slot.append(el("div", "none", "No preset is set up for this card (\"Load any model\" below can use it)."));
+    if (may && running.length) {                                              // what runs here still needs its Stop, preset file or not
+      const acts = el("div", "acts"), stop = el("button", "", "Stop"); stop.disabled = CTL.working;
+      stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }));
+      acts.append(stop); slot.append(acts);
+    }
+    return slot;
+  }
   const acts = el("div", "acts"), sel = el("select"); sel.setAttribute("aria-label", "Preset to load on " + title);
   allowed.forEach(p => { const o = el("option", "", p.id + (p.context ? " · ctx " + p.context : "")); o.value = p.id; sel.append(o); });
   if (CTL.choice[key] && allowed.some(p => p.id === CTL.choice[key])) sel.value = CTL.choice[key]; else if (here.length && allowed.some(p => p.id === here[0].preset)) sel.value = here[0].preset;
@@ -883,6 +905,68 @@ $("profAdd").addEventListener("click", () => $("profSteps").append(profStep(null
 $("profClose").addEventListener("click", () => $("prof").close());
 $("profForm").addEventListener("submit", profSave);
 
+// ── Load any model: a model found on disk, an engine image and the cards you choose (model_load_preview checks, model_load_start loads) ──
+const CH = { models: null, modelsSig: "", enginesSig: "", cardsSig: "", seq: 0, ok: false, may: false };
+function chCards() { const c = [...document.querySelectorAll("#chCards input:checked")].map(i => i.value); return c.includes("cpu") ? "cpu" : c.sort((a, b) => a - b).join(","); }
+function chArgs() {
+  const a = { file: $("chModel").value, image: $("chImage").value, gpus: chCards() };
+  if ($("chCtx").value) a.context = +$("chCtx").value;
+  if ($("chMoe").checked) a.cpu_moe = true;
+  return a;
+}
+function chSet(sel, items) { const keep = sel.value; sel.replaceChildren(...items.map(([v, t, off]) => { const o = new Option(t, v); o.disabled = !!off; return o; })); if (items.some(i => i[0] === keep)) sel.value = keep; }
+function chLoadModels() { return safe("model_search").then(r => { CH.models = r; chFill(); }); }
+function chFill() {
+  const r = CH.models, models = r && !r.__error ? r.models.filter(m => m.kind !== "mmproj") : [];
+  const sig = JSON.stringify(models.map(m => [m.path, m.header_ok]));
+  if (sig === CH.modelsSig) return; CH.modelsSig = sig;
+  chSet($("chModel"), models.length ? models.map(m => [m.path, m.file + " · " + (m.header_ok ? [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ") : "not a readable GGUF"), !m.header_ok]) : [["", r && r.__error ? "could not read: " + r.__error : "no model found", true]]);
+  chCheck();
+}
+function showChooser(info, engines) {
+  CH.may = !!(info.ui_control && info.mode === "operational");
+  const list = Array.isArray(engines) ? engines.filter(e => e.present !== false) : [];
+  const esig = JSON.stringify(list.map(e => [e.image, e.scanned, e.targets]));
+  if (esig !== CH.enginesSig) { CH.enginesSig = esig; chSet($("chImage"), list.length ? list.map(e => [e.image, e.image + (e.scanned ? " · " + [e.backend, (e.targets || []).join(" ")].filter(Boolean).join(" ") : " · not looked into yet")]) : [["", "no image on this machine", true]]); chCheck(); }
+  const cards = (PROF.cards || []).map(g => String(g.card)), csig = cards.join(",");
+  if (csig !== CH.cardsSig) {
+    CH.cardsSig = csig;
+    const box = $("chCards"), mk = (v, t) => { const l = el("label", "", " " + t), i = document.createElement("input"); i.type = "checkbox"; i.value = v; l.prepend(i); return l; };
+    box.replaceChildren(...cards.map(c => mk(c, "GPU " + c)), mk("cpu", "CPU"));
+    box.onchange = ev => { if (ev.target.value === "cpu" && ev.target.checked) box.querySelectorAll("input").forEach(i => { if (i !== ev.target) i.checked = false; }); else if (ev.target.checked) box.querySelector("input[value=cpu]").checked = false; chCheck(); };
+  }
+  $("chLoad").disabled = !(CH.ok && CH.may) || CTL.working;
+  if (!CH.models) chLoadModels();
+}
+async function chCheck() {
+  const seq = ++CH.seq, out = $("chOut"), a = chArgs();
+  CH.ok = false; $("chLoad").disabled = true;
+  if (!a.file || !a.image || !a.gpus) return fill(out, el("div", "none", "Choose a model, an engine and at least one card."));
+  fill(out, el("div", "none", "Checking..."));
+  const p = { file: a.file, image: a.image, gpus: a.gpus };
+  if (a.context) p.context = a.context;
+  if (a.cpu_moe) p.cpu_moe = "true";
+  const r = await safe("model_load_preview", p);
+  if (seq !== CH.seq) return;                                              // an older answer arriving late
+  if (r.__error) { const n = el("div", "note", r.__error); n.style.color = "var(--crit)"; return fill(out, n); }
+  const kids = [];
+  r.errors.forEach(t => { const n = el("div", "note", "Will not work: " + t); n.style.color = "var(--crit)"; kids.push(n); });
+  r.warnings.forEach(t => { const n = el("div", "note", t); n.style.color = "var(--warn)"; kids.push(n); });
+  if (r.ok) kids.unshift(el("div", "note", "Fits: " + [r.cards.map(c => "GPU " + c + (r.families[c] ? " (" + r.families[c] + ")" : "")).join(", "), "context " + r.context, "port " + r.port].join(" · ")));
+  const cmd = el("pre", "", r.command.join(" ")); cmd.style.whiteSpace = "pre-wrap"; kids.push(cmd);
+  fill(out, ...kids);
+  CH.ok = !!r.ok; $("chLoad").disabled = !(CH.ok && CH.may) || CTL.working;
+}
+["chModel", "chImage", "chCtx", "chMoe"].forEach(id => $(id).addEventListener("change", chCheck));
+$("chRefresh").addEventListener("click", () => { CH.modelsSig = ""; CH.models = null; chLoadModels(); });
+$("chForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const a = chArgs();
+  if (!CH.ok || !CH.may) return;
+  const file = a.file.split("/").pop();
+  ctlRun("Load " + file, "Load " + file + " with " + a.image + " on " + (a.gpus === "cpu" ? "the CPU" : "GPU " + a.gpus.replace(/,/g, " + ")) + "? It stops whatever runs on those cards first. A model can take a minute or more to answer.", "model_load_start", a, "chMsg");
+});
+
 // ── Details: the read-only views. They use no new power: GET /api/<action>, which a trusted browser may read. ──
 const DETAIL_VIEWS = [
   ["Node identity", "node_identity"], ["Peers (Wake-on-LAN)", "node_peers"], ["System", "node_system"], ["Storage", "node_storage"],
@@ -1004,7 +1088,7 @@ async function refresh() {
     CTL.may = !!(info.ui_control && info.mode === "operational");
     $("setLan").disabled = $("setInternet").disabled = !CTL.may;
     safe("recipe_list").then(showRecipes).catch(() => {});
-    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showInference(inf); showCurves(); showNetwork(net); showPcie(pcie);
+    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showChooser(info, engines); showInference(inf); showCurves(); showNetwork(net); showPcie(pcie);
     $("procs").textContent = procs.__error ? "Could not read: " + procs.__error : procs.output;
     $("audit").textContent = audit.__error ? "Could not read: " + audit.__error : audit.slice().reverse().map(a => a.ts + "  " + a.source + "  " + a.action + (a.ok ? "" : "  FAILED")).join("\n");
     $("updated").textContent = "Updated " + new Date().toLocaleTimeString();

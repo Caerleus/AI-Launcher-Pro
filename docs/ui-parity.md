@@ -13,7 +13,7 @@ Owner's rule (for the next session): whatever an AI can do through MCP (`/mcp`) 
 
 - The node registers **45 actions** (`@action` in `src/ainode/service.py`): 30 READ, 13 PRESET, 1 RECIPE, 1 SHELL.
 - The page names **23** of them (a search for each action name in `src/ainode/web/index.html`): `audit_tail`, `benchmark_results`, `job_result`, `node_benchmark_start`, `node_boot`, `node_disks`, `node_history`, `node_inference`, `node_info`, `node_inventory`, `node_logs`, `node_network`, `node_processes`, `node_status`, `preset_list`, `preset_load_start`, `preset_log`, `preset_stop`, `profile_list`, `profile_load_start`, `profile_save`, `profile_stop`, `profile_trash`.
-- The buttons that act are the ones in `UI_ACTIONS` (`server.py`): `preset_load_start`, `preset_stop`, `profile_load_start`, `profile_stop`, `profile_save`, `profile_trash`, `node_benchmark_start`; they work only with `ui_control: true` and a trusted browser (cookie, `SameSite=Strict`).
+- The buttons that act are the ones in `UI_ACTIONS` (`server.py`): `preset_load_start`, `model_load_start`, `preset_stop`, `profile_load_start`, `profile_stop`, `profile_save`, `profile_trash`, `node_benchmark_start`; they work only with `ui_control: true` and a trusted browser (cookie, `SameSite=Strict`).
 - **Caveat:** an action the page does not name may still be shown inside another one (for example GPU data inside `node_inventory`). Before building each control, check what the page already shows and add only what is missing. `node_boot` is already fetched by the page for the GPU windows; its boot panel (Above 4G, Resizable BAR) is still to build, but the action is named.
 
 ## The 22 actions the page does not name, in groups
@@ -42,3 +42,5 @@ Owner's rule (for the next session): whatever an AI can do through MCP (`/mcp`) 
    - **Decided (owner):** no restart from the button. A reload of the page alone is not enough: the node keeps the configuration it read at start (`_serve` in `cli.py`), so the notice names the restart too.
 
 Every control keeps what the AI path has: the same level, the same plan and approval, the same audit line (marked as coming from the page), and no new route outside `UI_ACTIONS`.
+
+The "Load any model" card (`model_load_preview` to check, `model_load_start` under `ui_control`) lets the owner pick a model found on disk, an engine image and any cards, with the node's compatibility check shown before the Load button works.

@@ -26,7 +26,7 @@ _OPEN_PATHS = {"/health", "/ui"}
 SHARE_PREFIX = "/share/"
 # What a trusted browser's page may DO, when the owner turned `ui_control` on: load and stop models, keep the node's profiles (save, set aside), run the speed test,
 # power the node, and find or forget an image's engine. Nothing else (no recipe, no shell). The same permission levels still apply.
-UI_ACTIONS = ("preset_load_start", "preset_stop", "profile_load_start", "profile_stop", "profile_save", "profile_trash", "node_benchmark_start",
+UI_ACTIONS = ("preset_load_start", "model_load_start", "preset_stop", "profile_load_start", "profile_stop", "profile_save", "profile_trash", "node_benchmark_start",
               "node_shutdown", "node_shutdown_cancel", "node_suspend", "node_wake", "image_engine_register", "image_engine_forget", "hardware_update", "shell_off", "shell_on", "model_checksum", "recipe_plan", "recipe_apply", "network_checks_set")
 
 
