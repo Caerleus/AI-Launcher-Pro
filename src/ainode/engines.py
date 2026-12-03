@@ -186,15 +186,41 @@ class CapsStore:
 
     def get(self, image: str, image_id: str | None) -> dict | None:
         entry = self._raw().get(image)
-        if not isinstance(entry, dict) or not image_id or entry.get("image_id") != image_id:
-            return None
+        if not isinstance(entry, dict) or not image_id or entry.get("image_id") != image_id or "backend" not in entry:
+            return None                                                  # no entry, a rebuilt image, or only what real loads taught (no scan yet)
         return {k: entry.get(k) for k in ("engine", "version", "backend", "targets", "scanned_at")}
+
+    def architectures(self, image: str, image_id: str | None) -> dict[str, str]:
+        """{model architecture: "ok" | "unsupported"} as learned from real loads with this image (an engine has no list of the architectures it knows)."""
+        entry = self._raw().get(image)
+        if not isinstance(entry, dict) or not image_id or entry.get("image_id") != image_id or not isinstance(entry.get("architectures"), dict):
+            return {}
+        return {a: v for a, v in entry["architectures"].items() if v in ("ok", "unsupported")}
+
+    def _write(self, entries: dict) -> None:
+        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".engcaps-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=2, sort_keys=True)
+        os.replace(tmp, self.path)
 
     def set(self, image: str, image_id: str, engine: str, caps: dict) -> None:
         with self._lock:
             entries = self._raw()
-            entries[image] = {"image_id": image_id, "engine": engine, **caps, "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._clock()))}
-            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".engcaps-")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(entries, f, indent=2, sort_keys=True)
-            os.replace(tmp, self.path)
+            old = entries.get(image) if isinstance(entries.get(image), dict) else {}
+            kept = old.get("architectures") if old.get("image_id") == image_id and isinstance(old.get("architectures"), dict) else {}
+            entries[image] = {"image_id": image_id, "engine": engine, **caps, "architectures": kept,
+                              "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._clock()))}
+            self._write(entries)
+
+    def note_architecture(self, image: str, image_id: str, architecture: str, status: str) -> None:
+        """Remember that a model of this architecture loaded ("ok") or that the engine did not know it ("unsupported") with this image."""
+        if status not in ("ok", "unsupported") or not image_id:
+            return
+        with self._lock:
+            entries = self._raw()
+            entry = entries.get(image) if isinstance(entries.get(image), dict) and entries[image].get("image_id") == image_id else {"image_id": image_id}
+            known = entry.get("architectures") if isinstance(entry.get("architectures"), dict) else {}
+            known[architecture] = status
+            entry["architectures"] = known
+            entries[image] = entry
+            self._write(entries)

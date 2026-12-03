@@ -81,6 +81,11 @@ def cards_for(gpu: str, known: list[str]) -> tuple[str, ...]:
         if len(known) < 2:
             raise BadRequest("'both' needs at least two GPUs in the node configuration (gpus)")
         return tuple(known)
+    if "," in gpu:                                              # an explicit set of cards, for example "1,2": the node's own choice of which ones work together
+        parts = gpu.split(",")
+        if len(set(parts)) != len(parts) or any(p not in known for p in parts) or len(parts) < 2:
+            raise BadRequest(f"gpu '{gpu}' must name two or more different cards of: {', '.join(known) or 'none configured'}")
+        return tuple(sorted(parts, key=int))
     if gpu not in known:
         raise BadRequest(f"gpu must be one of: {', '.join(known + ['both'] if len(known) > 1 else known) or 'none configured'} (or cpu, for a preset that lists it)")
     return (gpu,)
@@ -149,6 +154,11 @@ class Launcher:
         preset = self.presets.get(preset_id)
         if preset is None:
             raise BadRequest(f"unknown preset '{preset_id}' (available: {', '.join(sorted(self.presets)) or 'none'})")
+        return self.plan_preset(preset, gpu, context)
+
+    def plan_preset(self, preset: Preset, gpu: str, context: int | None = None) -> LoadPlan:
+        """The plan for a preset object (one from the preset files, or one the node built from a chosen engine and model: model_load_start)."""
+        preset_id = preset.id
         cards = self._cards(gpu)
         if gpu == "cpu" and not preset.allows_cpu:
             raise BadRequest(f"preset '{preset_id}' cannot run on the cpu (it needs \"cpu\" under gpus and an image for the cpu)")

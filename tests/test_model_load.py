@@ -1,0 +1,223 @@
+"""Choosing an engine and a model: GPU families from the kernel, cards given as a list, and the preview/start actions with their checks."""
+import os
+
+import pytest
+
+from ainode import gpuarch
+from ainode.executor import CommandResult
+from ainode.launcher import cards_for
+
+from conftest import FakeDocker, GPUS3, ok, write_config
+from test_model_search import make_gguf
+
+SCAN_ROCM_906 = "VERSION=version: 1 (abc)\nBACKEND=rocm\nTARGET=gfx906\n"
+SCAN_ROCM_1030 = "VERSION=version: 2 (def)\nBACKEND=rocm\nTARGET=gfx1030\n"
+GB = 10**9
+
+
+def build_sys(root, cards):
+    """cards: {render node: (pci address, kfd gfx_target_version, vram bytes)} -> a tiny /sys with the kernel's files."""
+    for node, (pci, version, vram) in cards.items():
+        dev = root / "bus/pci/devices" / pci
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "mem_info_vram_total").write_text(f"{vram}\n")
+        drm = root / "class/drm" / node
+        drm.mkdir(parents=True, exist_ok=True)
+        os.symlink(dev, drm / "device")
+        bus, rest = pci.split(":")[1:]
+        dev_fn = rest.split(".")
+        loc = (int(bus, 16) << 8) | (int(dev_fn[0], 16) << 3) | int(dev_fn[1])
+        nodes = root / "class/kfd/kfd/topology/nodes"
+        n = nodes / str(len(list(nodes.iterdir())) + 1 if nodes.exists() else 1)
+        n.mkdir(parents=True, exist_ok=True)
+        (n / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {version}\nlocation_id {loc}\ndomain 0\n")
+
+
+@pytest.fixture
+def machine(hermetic_machine):
+    build_sys(hermetic_machine / "sys", {"renderD128": ("0000:0b:00.0", 100300, 16 * GB), "renderD129": ("0000:43:00.0", 90006, 16 * GB)})
+    return hermetic_machine
+
+
+class ScanDocker(FakeDocker):
+    """FakeDocker that also answers the engine scan (docker run --entrypoint sh) per image, and fails a load with a given log."""
+
+    def __init__(self, scans, **kw):
+        super().__init__(**kw)
+        self.scans, self.log = scans, "loading..."
+        self.images = set(scans)
+
+    def docker(self, argv):
+        a = list(argv)
+        if a[:2] == ["docker", "run"] and "--entrypoint" in a:
+            image = a[a.index("-c") - 1]
+            return ok(a, self.scans[image])
+        if a[:2] == ["docker", "logs"]:
+            return ok(a, self.log)
+        return super().docker(argv)
+
+
+def model(tmp_path, name="Big-Q4_K_M.gguf", arch="llama"):
+    d = tmp_path / "models"
+    d.mkdir(exist_ok=True)
+    return str(make_gguf(d / name, arch=arch))
+
+
+# ── the kernel's view of the cards ───────────────────────────────────────────────────
+@pytest.mark.parametrize("version,name", [(90006, "gfx906"), (90010, "gfx90a"), (100300, "gfx1030"), (110000, "gfx1100"), (0, None), (-1, None)])
+def test_gfx_names(version, name):
+    assert gpuarch.gfx_name(version) == name
+
+
+def test_cards_get_their_family_and_memory_from_sys(machine):
+    c = gpuarch.cards({"0": ("/dev/dri/card1", "/dev/dri/renderD128"), "1": ("/dev/dri/renderD129",), "9": ("/dev/dri/renderD999",)}, machine / "sys")
+    assert c["0"] == {"pci": "0000:0b:00.0", "family": "gfx1030", "vram_bytes": 16 * GB}
+    assert c["1"]["family"] == "gfx906" and c["1"]["pci"] == "0000:43:00.0"
+    assert c["9"] == {"pci": None, "family": None, "vram_bytes": None}                 # nothing known: never guessed
+
+
+def test_a_machine_without_the_compute_driver_has_no_families(hermetic_machine):
+    assert gpuarch.families_by_pci(hermetic_machine / "sys") == {}
+
+
+# ── cards given as a list ──────────────────────────────────────────────────────────
+def test_cards_for_accepts_a_set_of_cards():
+    known = ["0", "1", "2"]
+    assert cards_for("2,1", known) == ("1", "2")
+    for bad in ("1,1", "1,7", "1,", "0,1,x"):
+        with pytest.raises(Exception, match="gpu"):
+            cards_for(bad, known)
+
+
+# ── preview ───────────────────────────────────────────────────────────────────────
+def svc_for(make_service, machine, tmp_path, scans=None, **cfg):
+    docker = ScanDocker(scans or {"img906": SCAN_ROCM_906, "img1030": SCAN_ROCM_1030})
+    svc = make_service(docker, engine_scan_unlisted=True, adhoc_port_start=8300, **cfg)
+    return svc, docker
+
+
+def test_preview_ok_on_a_matching_card(make_service, machine, tmp_path):
+    f = model(tmp_path)
+    svc, docker = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert r["ok"] and r["errors"] == [] and r["cards"] == ["1"] and r["families"] == {"1": "gfx906"}
+    assert r["preset"].startswith("adhoc-big-q4-k-m") and r["port"] == 8300 and r["context"] == 8192
+    assert r["engine_can_run"]["targets"] == ["gfx906"]
+    cmd = r["command"]
+    assert "img906" in cmd and "--cache-type-k" in cmd and cmd[cmd.index("--cache-type-k") + 1] == "q8_0"
+    assert not any(c[:2] == ("docker", "run") and "ainode-adhoc" in " ".join(c) for c in docker.calls)       # nothing started
+
+
+def test_preview_refuses_another_gpu_family_and_names_both(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img1030", "gpus": "1"}, "test")
+    assert not r["ok"] and "gfx906" in r["errors"][0] and "gfx1030" in r["errors"][0]
+
+
+def test_a_split_over_two_cards_checks_every_card(make_service, machine, tmp_path):
+    build_sys(machine / "sys", {"renderD130": ("0000:46:00.0", 90006, 16 * GB)})
+    svc = make_service(ScanDocker({"img906": SCAN_ROCM_906}), engine_scan_unlisted=True, gpus={**GPUS3})
+    r = svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "1,2"}, "test")
+    assert r["ok"] and r["cards"] == ["1", "2"]
+    r = svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "0,1"}, "test")
+    assert not r["ok"] and "card 0 is gfx1030" in r["errors"][0]
+
+
+def test_a_model_larger_than_the_cards_is_refused_unless_experts_go_to_ram(make_service, machine, tmp_path):
+    f = model(tmp_path)
+    os.truncate(f, 40 * GB)
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert not r["ok"] and "will not fit" in r["errors"][0]
+    r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "cpu_moe": True}, "test")
+    assert r["ok"] and "-cmoe" in r["command"]
+
+
+def test_context_cannot_exceed_what_the_model_was_trained_for(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "1", "context": 65536}, "test")
+    assert not r["ok"] and "32768" in r["errors"][0]
+
+
+def test_only_models_the_search_lists_and_images_on_this_machine(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    with pytest.raises(Exception, match="model_search"):
+        svc.dispatch("model_load_preview", {"file": "/etc/passwd", "image": "img906", "gpus": "1"}, "test")
+    with pytest.raises(Exception, match="not on this machine"):
+        svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "nope:1", "gpus": "1"}, "test")
+
+
+def test_an_unlisted_image_needs_the_owner_to_allow_it(make_service, machine, tmp_path):
+    docker = ScanDocker({"img906": SCAN_ROCM_906})
+    svc = make_service(docker)
+    with pytest.raises(Exception, match="engine_scan_unlisted"):
+        svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "1"}, "test")
+
+
+def test_a_file_that_is_not_a_gguf_is_an_error_not_a_crash(make_service, machine, tmp_path):
+    d = tmp_path / "models"
+    d.mkdir(exist_ok=True)
+    (d / "junk.gguf").write_bytes(b"not a model")
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": str(d / "junk.gguf"), "image": "img906", "gpus": "1"}, "test")
+    assert not r["ok"] and "not a readable GGUF" in r["errors"][0]
+
+
+# ── start ─────────────────────────────────────────────────────────────────────────
+def wait(svc, job_id):
+    return svc.jobs.result(job_id, 5)
+
+
+def test_start_loads_registers_a_preset_and_remembers_the_architecture(make_service, machine, tmp_path):
+    f = model(tmp_path, arch="qwen3moe")
+    docker = ScanDocker({"img906": SCAN_ROCM_906})
+    svc = make_service(docker, engine_scan_unlisted=True, adhoc_port_start=8300)
+    started = svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert started["state"] == "started" and started["port"] == 8300 and started["preset"] in svc.presets
+    res = wait(svc, started["job_id"])
+    assert res["state"] == "done" and any(n.startswith("ainode-adhoc-") for n in docker.running)
+    image_id = "abc123def456"
+    assert svc.caps.architectures("img906", image_id) == {"qwen3moe": "ok"}
+    again = svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert again["port"] == 8300 and again["preset"] == started["preset"]             # the same model keeps its preset and its port
+    stopped = svc.dispatch("preset_stop", {"preset": started["preset"]}, "test")
+    assert not any(n.startswith("ainode-adhoc-") for n in docker.running) and stopped
+
+
+def test_a_load_with_errors_is_refused_and_nothing_is_registered(make_service, machine, tmp_path):
+    docker = ScanDocker({"img1030": SCAN_ROCM_1030})
+    svc = make_service(docker, engine_scan_unlisted=True)
+    before = set(svc.presets)
+    with pytest.raises(Exception, match="gfx906"):
+        svc.dispatch("model_load_start", {"file": model(tmp_path), "image": "img1030", "gpus": "1"}, "test")
+    assert set(svc.presets) == before and not docker.running
+
+
+def test_an_unknown_architecture_is_remembered_and_the_next_try_is_refused(make_service, machine, tmp_path):
+    f = model(tmp_path, arch="flint")
+    docker = ScanDocker({"img906": SCAN_ROCM_906})
+    docker.log = "llama_model_load: error: unknown model architecture: 'flint'"
+    svc = make_service(docker, engine_scan_unlisted=True, health=lambda h, p: False)
+    started = svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert wait(svc, started["job_id"])["state"] == "failed"
+    assert svc.caps.architectures("img906", "abc123def456") == {"flint": "unsupported"}
+    assert started["preset"] not in svc.presets                                      # the failed preset is not kept
+    with pytest.raises(Exception, match="did not know the architecture"):
+        svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1"}, "test")
+
+
+def test_the_port_skips_ports_the_presets_use(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    taken = svc.presets["example-model"].port
+    svc.config = svc.config.__class__(**{**svc.config.__dict__, "adhoc_port_start": taken})
+    r = svc.dispatch("model_load_preview", {"file": model(tmp_path), "image": "img906", "gpus": "1"}, "test")
+    assert r["port"] == taken + 1
+
+
+def test_the_adhoc_settings_are_checked(tmp_path):
+    from ainode.config import ConfigError, load_config
+    for key, value in (("adhoc_port_start", 80), ("adhoc_context", 10), ("adhoc_cache_type", "Q8 0"), ("adhoc_port_start", True)):
+        with pytest.raises(ConfigError, match=key):
+            load_config(write_config(tmp_path, **{key: value}))
+    cfg = load_config(write_config(tmp_path))
+    assert (cfg.adhoc_port_start, cfg.adhoc_context, cfg.adhoc_cache_type) == (8200, 8192, "q8_0")

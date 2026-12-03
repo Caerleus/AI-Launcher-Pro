@@ -21,7 +21,7 @@ from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
 from .audit import AuditLog
-from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod
+from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
 from .jobs import JobFailed, JobManager, UnknownJob
@@ -103,6 +103,7 @@ class NodeService:
         self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file)
         self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
         self.headers = modelsearch.HeaderCache(config.model_headers_file)      # what each .gguf header says, read once per file
+        self._sys = Path(sys_root or "/sys")
         self.caps = engines_mod.CapsStore(config.engine_caps_file)      # what the node found inside each image (version, backend, GPU families)
         self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
         self._last_counters: dict[str, dict] = {}
@@ -612,6 +613,143 @@ class NodeService:
         roots = [(f, "preset") for f in dict.fromkeys(f for p in self.presets.values() for f in p.folders)]
         roots += [(f, "config") for f in self.config.model_folders if f not in {r for r, _ in roots}]
         return modelsearch.search(roots, self.config.model_search_depth, self.headers, used)
+
+    # ── choosing an engine and a model: look first, then load ────────────────────────────────────
+    def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None) -> dict:
+        """Everything model_load_preview shows and model_load_start checks: the model (one model_search found), the engine image, the cards, what the image can run on them,
+        and the exact `docker run`. `errors` stop a load, `warnings` do not. Nothing runs and nothing is written, except that an image never looked into is looked into once."""
+        if self._win:
+            raise ActionFailed("loading models is not available on Windows yet")
+        if not isinstance(file, str) or not isinstance(image, str) or not isinstance(gpus, str):
+            raise BadArguments("file, image and gpus must be text")
+        errors: list[str] = []
+        warnings: list[str] = []
+        row = next((m for m in self.model_search()["models"] if m["path"] == file), None)
+        if row is None:
+            raise BadArguments("file must be the path of a model that model_search lists (it looks only in the preset folders and model_folders)")
+        if row["kind"] == "mmproj":
+            errors.append("this file is a multimodal projector, not a model: it is loaded together with a model (--mmproj in a preset)")
+        if not row["header_ok"]:
+            errors.append(f"the file is not a readable GGUF: {row['header_why']}")
+        if not models_mod.MODEL_FILE.fullmatch(row["file"]):
+            raise BadArguments("the file name must be plain letters, digits and . _ + ( ) - without spaces")
+        local = engines_mod.local_images(self.executor)
+        if image not in local:
+            raise ActionFailed(f"image '{image}' is not on this machine (docker pull or build it first); images here: {', '.join(sorted(local)) or 'none'}")
+        listed = {i for p in self.presets.values() for i in engines_mod.images_of(p)} | set(self.config.recipe_images) | set(self.launcher.engines.all()) | set(self.config.engine_paths)
+        if image not in listed and not self.config.engine_scan_unlisted:
+            raise PermissionDenied(f"image '{image}' is not one the owner listed (used by a preset, recipe_images or engine_paths); set engine_scan_unlisted: true in config.yaml to allow any image")
+        try:
+            cards = self.launcher._cards(gpus)
+            backend = self.config.backend_of(cards)
+        except (BadRequest, ConfigError) as e:
+            raise BadArguments(str(e)) from None
+        engine, _ = self.launcher.engine_of(image)
+        caps = self.caps.get(image, local[image])
+        if caps is None:                                                   # never looked into: once, now
+            caps, why = engines_mod.scan(self.executor, image, engine or ENGINE_BINARY)
+            if caps:
+                self.caps.set(image, local[image], engine or ENGINE_BINARY, caps)
+            else:
+                warnings.append(f"could not look inside '{image}' to see what it can run ({why}): the GPU family was not checked")
+        families = {k: v["family"] for k, v in gpuarch.cards(self.config.gpus, self._sys).items() if k in cards}
+        if caps:
+            wanted = {"nvidia": "cuda"}.get(backend, backend)
+            if caps["backend"] != wanted:
+                errors.append(f"the engine in '{image}' is built for {caps['backend']} and the cards {', '.join(cards)} are {wanted}")
+            elif backend == "rocm" and caps["targets"]:
+                for k in cards:
+                    if families.get(k) is None:
+                        warnings.append(f"could not tell which GPU family card {k} is: the engine's ({', '.join(caps['targets'])}) was not checked against it")
+                    elif families[k] not in caps["targets"]:
+                        errors.append(f"card {k} is {families[k]} but the engine in '{image}' was built for {', '.join(caps['targets'])}")
+        arch = row["architecture"]
+        learned = self.caps.architectures(image, local[image]) if arch else {}
+        if arch and learned.get(arch) == "unsupported":
+            errors.append(f"the engine in '{image}' did not know the architecture '{arch}' the last time it tried (a model of this kind needs another engine)")
+        elif arch and learned.get(arch) != "ok":
+            warnings.append(f"no '{arch}' model has loaded with '{image}' yet: if its engine does not know the architecture the load fails, and the node remembers it")
+        total = [v["vram_bytes"] for k, v in gpuarch.cards(self.config.gpus, self._sys).items() if k in cards]
+        if backend != "cpu" and not cpu_moe and total and all(total) and row["size_bytes"] > sum(total) * 0.98:
+            errors.append(f"the model is {row['size_gb']} GB and the cards have {round(sum(total) / 1e9, 1)} GB of video memory in all: it will not fit (cpu_moe puts a mixture-of-experts model's experts in RAM)")
+        trained = row["context_length"] if isinstance(row["context_length"], int) and row["context_length"] > 0 else None
+        chosen = context if context is not None else min(self.config.adhoc_context, trained or self.config.adhoc_context)
+        if isinstance(chosen, bool) or not isinstance(chosen, int) or not 512 <= chosen <= 1_048_576:
+            raise BadArguments("context must be a whole number between 512 and 1048576")
+        if trained and chosen > trained:
+            errors.append(f"context {chosen} is more than the {trained} this model was trained for")
+        ctype = cache or self.config.adhoc_cache_type
+        stem = re.sub(r"[^a-z0-9]+", "-", row["file"].lower().removesuffix(".gguf")).strip("-")[:22] or "model"
+        pid = f"adhoc-{stem}"
+        taken = {p.port for k, p in self.presets.items() if k != pid}
+        port = self.presets[pid].port if pid in self.presets else next((n for n in range(self.config.adhoc_port_start, 65536) if n not in taken), None)
+        if port is None:
+            raise ActionFailed("no free port from adhoc_port_start up")
+        shown = min(chosen, trained) if trained else chosen             # the plan is built within the model's limit; asking for more is the error above
+        try:
+            preset = Preset(id=pid, description=f"{row['file']} on {image} (chosen from the node, not a preset file)", file=row["file"], folders=[row["folder"]], image=image,
+                            port=port, context=shown, context_max=trained or 1_048_576,
+                            cache={"k": ctype, "v": ctype}, args=["-cmoe"] if cpu_moe else [])
+            plan = self.launcher.plan_preset(preset, gpus, shown)
+        except BadRequest as e:
+            raise BadArguments(str(e)) from None
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+        except ValueError as e:                                          # a cache type or context the preset rules refuse
+            raise BadArguments(str(e).splitlines()[-1] if str(e) else "the choice was refused") from None
+        return {"ok": not errors, "errors": errors, "warnings": warnings, "preset": pid, "file": row["file"], "architecture": arch, "image": image, "backend": backend,
+                "cards": list(cards), "families": families, "context": shown, "port": port, "engine": engine or ENGINE_BINARY,
+                "engine_can_run": ({k: caps[k] for k in ("backend", "targets", "version")} if caps else None), "_preset": preset, "_plan": plan}
+
+    @action(Level.READ)
+    def model_load_preview(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:
+        """What loading this model with this engine would do, and whether it can work, before anything starts. `file` is a `path` from `model_search`, `image` an image from `image_engines`,
+        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (default `adhoc_context`, never more than the
+        model was trained for), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) are optional. The answer has `ok`, `errors`
+        (they stop a load: the engine is built for another GPU family or backend, an architecture the engine did not know, a model larger than the cards' memory), `warnings`, the `cards` with their GPU
+        `families`, what the `engine_can_run` (backend, GPU families, version), the `port` and the exact `command`. An image the node never looked into is looked into once (no network, no GPU)."""
+        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache)
+        plan = out.pop("_plan")
+        out.pop("_preset")
+        out["command"] = list(plan.argv)
+        return out
+
+    @action(Level.PRESET)
+    def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None) -> dict:
+        """Load a model with the engine and the cards you choose, without a preset file: the same checks as `model_load_preview` (a load with `errors` is refused), then the load of a preset the
+        node builds for this one (`adhoc-<model>`, kept until the node restarts; stop it with `preset_stop`, reload it with this action). Containers that hold those cards are removed first.
+        Returns a job_id at once; follow it with job_result. If the engine does not know the model's architecture the load fails and the node remembers it for this image."""
+        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache)
+        preset, plan = out.pop("_preset"), out.pop("_plan")
+        if out["errors"]:
+            raise ActionFailed("; ".join(out["errors"]))
+        try:
+            self.launcher.check_images([plan])
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+        if self.launcher._lock.locked():
+            raise BusyError("another load or stop is in progress")
+        image_id = engines_mod.local_images(self.executor).get(image, "")
+        arch = out["architecture"]
+        known = preset.id in self.presets
+        self.presets[preset.id] = preset
+
+        def work(progress):
+            try:
+                result = self.launcher.load(plan, progress)
+            except LaunchError as e:
+                if arch and "unknown model architecture" in str(e):
+                    self.caps.note_architecture(image, image_id, arch, "unsupported")
+                if not known:
+                    self.presets.pop(preset.id, None)
+                raise
+            if arch:
+                self.caps.note_architecture(image, image_id, arch, "ok")
+            return result
+        job = self.jobs.start("model_load_start", work, on_finish=lambda j: self.audit.record(source="job", action=f"model_load_start.{j.id}", args={"file": preset.file, "image": image, "gpus": gpus},
+                                                                                              ok=j.error is None, error=j.error), start_now=False)
+        self._after_audit(job.launch)
+        return {"job_id": job.id, "state": "started", "preset": preset.id, "port": out["port"], "cards": out["cards"], "warnings": out["warnings"]}
 
     # ── the node's own door (not an action: the share token, not the main one, opens it; see server.py) ──
     def share_listing(self) -> list[dict]:
