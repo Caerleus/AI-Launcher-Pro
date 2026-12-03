@@ -920,7 +920,13 @@ function showEngines(info, list) {
   if (!list.length) kids.push(el("div", "none", "No image is listed yet."));
   list.forEach(e => {
     const r = el("div", "row"), users = e.used_by.length ? " · used by " + e.used_by.join(", ") : "";
-    r.append(el("span", "label", e.image), el("span", "val", e.engine + " · " + e.source + users + (e.present === false ? " · not on this machine" : "")));
+    const what = e.scanned ? [e.backend, (e.targets || []).join(" "), e.version].filter(Boolean).join(" · ") : (e.present === false ? "" : "not looked into yet");
+    r.append(el("span", "label", e.image), el("span", "val", (e.engine || "engine unknown") + " · " + e.source + users + (e.listed ? "" : " · no preset uses it") + (e.present === false ? " · not on this machine" : "") + (what ? " · " + what : "")));
+    if (e.engine === null || e.source === "default") {
+      const f = el("button", "", e.scanned ? "Look again" : "Find the engine"); f.disabled = !may;
+      f.addEventListener("click", () => ctlRun("Find the engine in " + e.image, "Look for llama-server inside " + e.image + "? The node starts the image for an instant, with no network and no GPU; nothing is downloaded.", "image_engine_register", { image: e.image }, "engMsg"));
+      r.append(f);
+    }
     if (e.source === "registered") {
       const b = el("button", "", "Forget"); b.disabled = !may;
       b.addEventListener("click", () => ctlRun("Forget " + e.image, "Forget the engine registered for " + e.image + "? Its presets go back to the default engine path.", "image_engine_forget", { image: e.image }, "engMsg"));

@@ -111,3 +111,90 @@ def images_of(preset) -> list[str]:
     for value in preset.images.values():
         found += list(value.values()) if isinstance(value, dict) else [value]
     return [i for i in dict.fromkeys(found) if isinstance(i, str)]
+
+
+# ── what each image can run: the GPU families its engine was built for, and its version ───────────────────────────────────────────────
+IMAGE_NAME_OK = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+SCAN_TIMEOUT_SECONDS = 120.0
+# One fixed script, run inside the image with its entrypoint replaced by `sh`. The only thing passed to it is the engine's path (`$1`), already validated.
+# It prints lines `VERSION=`, `BACKEND=` and `TARGET=`; the node reads nothing else. Targets are looked for in the engine and in the ggml libraries
+# beside it (a build may link ggml in or keep it in .so files).
+SCAN_SCRIPT = r'''p="$1"; d=$(dirname "$p")
+echo "VERSION=$("$p" --version 2>&1 | grep -m1 -i version | cut -c1-80)"
+for l in hip cuda vulkan sycl; do ls "$d"/libggml-$l.so* >/dev/null 2>&1 && echo "BACKEND=$l"; done
+for f in "$p" "$d"/libggml-hip.so* "$d"/libggml-cuda.so*; do [ -f "$f" ] && grep -ao -E "gfx[0-9a-f]{3,4}|sm_[0-9]{2,3}" "$f"; done | sort -u | sed "s/^/TARGET=/"'''
+BACKEND_NAMES = {"hip": "rocm", "cuda": "cuda", "vulkan": "vulkan", "sycl": "intel"}
+
+
+def local_images(executor: Executor) -> dict[str, str]:
+    """image name -> image id, for every tagged image on this machine (one `docker images`). Untagged images and odd names are left out."""
+    r = executor.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"], timeout=30.0)
+    if not r.ok:
+        return {}
+    found: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        name, _, image_id = line.strip().rpartition(" ")
+        if name and image_id and "<none>" not in name and IMAGE_NAME_OK.match(name):
+            found[name] = image_id
+    return found
+
+
+def parse_caps(text: str) -> dict:
+    """The lines of SCAN_SCRIPT -> {"version": str|None, "backend": rocm|cuda|vulkan|intel|cpu, "targets": [gfx906, ...]}.
+    A `gfx` target means rocm and an `sm_` target means cuda, whatever libraries were found; no library and no target means cpu."""
+    version, backends, targets = None, [], set()
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        value = value.strip()
+        if key == "VERSION" and value:
+            version = value
+        elif key == "BACKEND" and value in BACKEND_NAMES and BACKEND_NAMES[value] not in backends:
+            backends.append(BACKEND_NAMES[value])
+        elif key == "TARGET" and value[:3] in ("gfx", "sm_"):
+            targets.add(value)
+    if any(t.startswith("gfx") for t in targets) and "rocm" not in backends:
+        backends.append("rocm")
+    if any(t.startswith("sm_") for t in targets) and "cuda" not in backends:
+        backends.append("cuda")
+    return {"version": version, "backend": backends[0] if backends else "cpu", "targets": sorted(targets)}
+
+
+def scan(executor: Executor, image: str, engine: str) -> tuple[dict | None, str]:
+    """Look inside `image` once: the engine's version, the backend and the GPU families it was built for. (caps, "") or (None, why).
+    The image runs for a moment with no network, no GPU, no volume, a read-only file system, no extra rights and small limits; nothing is downloaded."""
+    argv = ["docker", "run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--pids-limit=64", "--memory=1g", "--entrypoint", "sh", image, "-c", SCAN_SCRIPT, "sh", engine]
+    r = executor.run(argv, timeout=SCAN_TIMEOUT_SECONDS)
+    if not r.ok:
+        return None, r.stderr.strip() or f"exit code {r.returncode}"
+    return parse_caps(r.stdout), ""
+
+
+class CapsStore:
+    """image name -> what `scan` found, with the image id it was found in (a rebuilt image under the same tag has a new id, so its old answer is not shown)."""
+
+    def __init__(self, path: Path, clock: Callable[[], float] = time.time):
+        self.path, self._clock = Path(path), clock
+        self._lock = threading.Lock()
+
+    def _raw(self) -> dict:
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    def get(self, image: str, image_id: str | None) -> dict | None:
+        entry = self._raw().get(image)
+        if not isinstance(entry, dict) or not image_id or entry.get("image_id") != image_id:
+            return None
+        return {k: entry.get(k) for k in ("engine", "version", "backend", "targets", "scanned_at")}
+
+    def set(self, image: str, image_id: str, engine: str, caps: dict) -> None:
+        with self._lock:
+            entries = self._raw()
+            entries[image] = {"image_id": image_id, "engine": engine, **caps, "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._clock()))}
+            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".engcaps-")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(entries, f, indent=2, sort_keys=True)
+            os.replace(tmp, self.path)

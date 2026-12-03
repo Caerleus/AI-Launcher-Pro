@@ -39,6 +39,8 @@ class FakeExecutor:
             return ok(argv, "sha256:0123456789abcdef\n")
         if self.handler and (r := self.handler(argv)) is not None:
             return r
+        if argv[:2] == ("docker", "images"):                              # the tagged images on this machine: the ones in `images`, none when it is None
+            return ok(argv, "".join(f"{name} abc123def456\n" for name in sorted(self.images or ())))
         return self.results.get(argv, CommandResult(argv, 127, "", "not faked in this test"))
 
 

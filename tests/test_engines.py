@@ -146,7 +146,7 @@ def test_register_a_given_path_checks_that_exact_file(make_service, tmp_path):
     ex = docker_with({PUBLIC: {"/opt/tandem/tandem-server"}})
     svc = make_service(ex)
     assert register(svc, PUBLIC, "/opt/tandem/tandem-server")["engine"] == "/opt/tandem/tandem-server"
-    assert [c[-1] for c in ex.calls if c[:2] == ("docker", "run")] == ["/opt/tandem/tandem-server"]          # it looked at that path only
+    assert [c[-1] for c in ex.calls if c[:2] == ("docker", "run") and "test" in c] == ["/opt/tandem/tandem-server"]          # it looked at that path only
 
 
 def test_register_says_when_the_default_is_already_right_and_writes_nothing(make_service, tmp_path):
@@ -257,7 +257,8 @@ def test_image_engines_lists_every_image_with_who_decided(make_service, tmp_path
     svc = make_service(ex, engine_paths={FULL: "/app/build/bin/llama-server"})
     svc.launcher.engines.set(PUBLIC, "/app/llama-server")
     rows = {r["image"]: r for r in svc.dispatch("image_engines", {}, "test")}
-    assert rows[PUBLIC] == {"image": PUBLIC, "engine": "/app/llama-server", "source": "registered", "used_by": ["pub"], "present": True}
+    assert rows[PUBLIC] == {"image": PUBLIC, "engine": "/app/llama-server", "source": "registered", "used_by": ["pub"], "present": True, "listed": True,
+                            "scanned": False, "backend": None, "targets": None, "version": None}
     assert rows[FULL]["source"] == "config" and rows[FULL]["present"] is False and rows[FULL]["used_by"] == ["full"]
     own = next(r for r in rows.values() if "example-model" in r["used_by"])
     assert own["source"] == "default" and own["engine"] == ENGINE_BINARY
@@ -300,3 +301,97 @@ def test_no_source_file_builds_a_user_flag_for_a_run_container():
     for name in ("launcher.py", "gpubackends.py"):
         text = (src / name).read_text(encoding="utf-8")
         assert '"--user"' not in text and "'--user'" not in text and "--user=" not in text, f"{name} must not pass --user to a run container"
+
+
+# ── what an image can run: version, backend and the GPU families the engine was built for ─────────────────────────────────────────────────
+from ainode.engines import CapsStore, local_images, parse_caps, scan
+
+SCAN_OUT = "VERSION=version: 5123 (abc1234)\nBACKEND=hip\nTARGET=gfx906\nTARGET=gfx906\n"
+
+
+def docker_scanning(engines, scan_out=SCAN_OUT, scan_fail=None):
+    """docker_with, plus the scan run (`--entrypoint sh`) answering with `scan_out`."""
+    base = docker_with(engines)
+    plain = base.handler
+
+    def handler(argv):
+        a = list(argv)
+        if a[:2] == ["docker", "run"] and "sh" in a and "--entrypoint" in a:
+            return CommandResult(tuple(a), 1, "", scan_fail) if scan_fail else ok(a, scan_out)
+        return plain(argv)
+    base.handler = handler
+    return base
+
+
+def test_parse_caps_reads_version_backend_and_targets():
+    assert parse_caps(SCAN_OUT) == {"version": "version: 5123 (abc1234)", "backend": "rocm", "targets": ["gfx906"]}
+    assert parse_caps("TARGET=sm_86\nBACKEND=cuda") == {"version": None, "backend": "cuda", "targets": ["sm_86"]}
+    assert parse_caps("TARGET=gfx1030")["backend"] == "rocm"                       # a gfx target means rocm even when no library says so
+    assert parse_caps("") == {"version": None, "backend": "cpu", "targets": []}
+    assert parse_caps("TARGET=rm -rf\nBACKEND=evil")["targets"] == []              # only what looks like a GPU family or a known backend is kept
+
+
+def test_scan_runs_one_locked_down_container_and_passes_only_the_path():
+    ex = docker_scanning({PUBLIC: {"/app/llama-server"}})
+    caps, why = scan(ex, PUBLIC, "/app/llama-server")
+    argv = next(c for c in ex.calls if c[:2] == ("docker", "run"))
+    assert caps["backend"] == "rocm" and why == ""
+    for flag in ("--network=none", "--read-only", "--cap-drop=ALL", "--pull=never", "--security-opt=no-new-privileges"):
+        assert flag in argv
+    assert argv[-1] == "/app/llama-server" and "--gpus" not in argv and "--device" not in argv and "--volume" not in argv
+
+
+def test_scan_says_why_when_the_image_cannot_be_looked_into():
+    ex = docker_scanning({PUBLIC: {"/app/llama-server"}}, scan_fail="sh: not found")
+    assert scan(ex, PUBLIC, "/app/llama-server") == (None, "sh: not found")
+
+
+def test_local_images_keeps_only_tagged_images():
+    ex = FakeExecutor(handler=lambda a: ok(a, "a/b:one 111\n<none>:<none> 222\nbad name:x 333\nc:two 444\n") if a[:2] == ("docker", "images") else None)
+    assert local_images(ex) == {"a/b:one": "111", "c:two": "444"}
+
+
+def test_caps_hide_after_the_image_is_rebuilt(tmp_path):
+    store = CapsStore(tmp_path / "caps.json")
+    store.set(PUBLIC, "id1", "/app/llama-server", {"version": "v", "backend": "rocm", "targets": ["gfx906"]})
+    assert store.get(PUBLIC, "id1")["targets"] == ["gfx906"]
+    assert store.get(PUBLIC, "id2") is None and store.get(PUBLIC, None) is None and store.get("other", "id1") is None
+
+
+def test_register_stores_what_the_image_can_run_and_the_list_shows_it(make_service, tmp_path):
+    use_image(tmp_path, "pub", PUBLIC)
+    ex = docker_scanning({PUBLIC: {"/app/llama-server"}})
+    ex.images = {PUBLIC}
+    svc = make_service(ex)
+    out = register(svc, PUBLIC)
+    assert out["caps"] == {"version": "version: 5123 (abc1234)", "backend": "rocm", "targets": ["gfx906"]} and out["caps_note"] is None
+    row = next(r for r in svc.dispatch("image_engines", {}, "test") if r["image"] == PUBLIC)
+    assert row["scanned"] and row["backend"] == "rocm" and row["targets"] == ["gfx906"] and row["version"].startswith("version: 5123")
+
+
+def test_a_failed_scan_does_not_refuse_the_registration(make_service, tmp_path):
+    use_image(tmp_path, "pub", PUBLIC)
+    svc = make_service(docker_scanning({PUBLIC: {"/app/llama-server"}}, scan_fail="no shell here"))
+    out = register(svc, PUBLIC)
+    assert out["registered"] and out["caps"] is None and out["caps_note"] == "no shell here"
+
+
+def test_an_image_nobody_listed_is_shown_but_not_scanned_unless_the_owner_allows_it(make_service, tmp_path):
+    ex = docker_scanning({"stranger/llama:x": {"/app/llama-server"}})
+    ex.images = {"stranger/llama:x"}
+    svc = make_service(ex)
+    row = next(r for r in svc.dispatch("image_engines", {}, "test") if r["image"] == "stranger/llama:x")
+    assert row["listed"] is False and row["source"] == "unknown" and row["engine"] is None and row["scanned"] is False
+    with pytest.raises(PermissionDenied, match="engine_scan_unlisted"):
+        register(svc, "stranger/llama:x")
+    svc2 = make_service(ex, engine_scan_unlisted=True)
+    assert register(svc2, "stranger/llama:x")["caps"]["backend"] == "rocm"
+
+
+def test_engine_scan_settings_are_checked(tmp_path):
+    from ainode.config import ConfigError, load_config
+    from conftest import write_config
+    with pytest.raises(ConfigError, match="engine_scan_unlisted"):
+        load_config(write_config(tmp_path, engine_scan_unlisted="yes"))
+    with pytest.raises(ConfigError, match="engine_caps_file"):
+        load_config(write_config(tmp_path, engine_caps_file="../x.json"))

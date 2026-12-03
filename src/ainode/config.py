@@ -128,7 +128,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "ssh_sources"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "engine_caps_file", "engine_scan_unlisted", "ssh_sources"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -384,6 +384,8 @@ class NodeConfig:
     history_hours: int = 24                      # how far back the readings are kept (1 to 168)
     history_file: Path | None = None             # where they are kept on disk so a restart finds them again (history.jsonl); None = memory only
     pcie_warn_per_hour: int = 20                 # correctable PCIe errors in the last hour from which a device is "warn" (any non-fatal or fatal error is "crit")
+    engine_caps_file: Path = Path("engine_caps.json")   # what the node found inside each image (version, backend, GPU families); rebuilt by scanning
+    engine_scan_unlisted: bool = False           # true lets the node look inside any image on this machine, not only the ones a preset or recipe_images lists
     pcie_file: Path | None = None                # where the hourly PCIe error samples are kept so a restart finds them again (pcie_errors.jsonl); None = memory only
     base_dir: Path = Path(".")                   # the folder of config.yaml (where service.log lives on Windows)
 
@@ -657,6 +659,12 @@ def load_config(path: str | Path) -> NodeConfig:
     if recipes_enabled and token is None and not lan_trust:
         raise ConfigError("recipes_enabled: true is refused without a token: recipes install software, so only a caller with the token may use them. "
                           f"Run `ainode token --write {path.name}` first, list your LAN in `lan_trust` (low protection), or leave recipes off")
+    engine_scan_unlisted = raw.get("engine_scan_unlisted", False)
+    if not isinstance(engine_scan_unlisted, bool):
+        raise ConfigError("engine_scan_unlisted must be true or false")
+    engine_caps_name = raw.get("engine_caps_file", "engine_caps.json")
+    if not isinstance(engine_caps_name, str) or not engine_caps_name or "/" in engine_caps_name or "\\" in engine_caps_name:
+        raise ConfigError("engine_caps_file must be a file name (default engine_caps.json)")
     suspend_enabled = raw.get("suspend_enabled", False)
     if not isinstance(suspend_enabled, bool):
         raise ConfigError("suspend_enabled must be true or false")
@@ -800,6 +808,8 @@ def load_config(path: str | Path) -> NodeConfig:
         history_file=(base / history_name).resolve() if history_name else None,
         pcie_warn_per_hour=pcie_warn,
         pcie_file=(base / pcie_name).resolve() if pcie_name else None,
+        engine_caps_file=(base / engine_caps_name).resolve(),
+        engine_scan_unlisted=engine_scan_unlisted,
         network_check_interval_seconds=net_interval,
         network_check_lan=raw.get("network_check_lan", True),
         network_check_internet=raw.get("network_check_internet", True),

@@ -102,6 +102,7 @@ class NodeService:
         self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
         self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file)
         self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
+        self.caps = engines_mod.CapsStore(config.engine_caps_file)      # what the node found inside each image (version, backend, GPU families)
         self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
         self._last_counters: dict[str, dict] = {}
         self.prefs = netcheck.Prefs(config.prefs_file, {"network_lan": config.network_check_lan, "network_internet": config.network_check_internet})
@@ -639,18 +640,30 @@ class NodeService:
     def image_engines(self) -> list[dict]:
         """Where llama-server is inside every image the presets use (and every image registered): `engine` is the path the node will run, `source` says who
         decided it: `config` (engine_paths in config.yaml), `registered` (the node found and checked it: `image_engine_register`) or `default` (the node's own
-        images; a public llama.cpp image that keeps the server in /app needs registering). `present` says whether the image is on this machine."""
+        images; a public llama.cpp image that keeps the server in /app needs registering). `present` says whether the image is on this machine.
+        Every tagged image on this machine is listed. `listed` says whether a preset or recipe_images names it; an image nobody listed has `source: unknown`.
+        After `image_engine_register` has looked inside an image, `scanned` is true and `backend` (rocm, cuda, vulkan, intel, cpu), `targets` (the GPU families the engine
+        was built for, for example gfx906 or gfx1030: a card of another family cannot use that engine) and `version` say what it can run."""
         used: dict[str, list[str]] = {}
         for p in self.presets.values():
             for image in engines_mod.images_of(p):
                 used.setdefault(image, []).append(p.id)
         for image in {**self.launcher.engines.all(), **self.config.engine_paths}:
             used.setdefault(image, [])
+        local = {} if self._win else engines_mod.local_images(self.executor)
+        listed = set(used) | set(self.config.recipe_images)
+        for image in local:
+            used.setdefault(image, [])
         rows = []
         for image in sorted(used):
             path, source = self.launcher.engine_of(image)
-            rows.append({"image": image, "engine": path or ENGINE_BINARY, "source": source, "used_by": sorted(used[image]),
-                         "present": self.launcher.image_problem(image) is None if not self._win else None})
+            caps = self.caps.get(image, local.get(image)) or {}
+            row = {"image": image, "engine": path or ENGINE_BINARY, "source": source, "used_by": sorted(used[image]),
+                   "present": (image in local or self.launcher.image_problem(image) is None) if not self._win else None, "listed": image in listed,
+                   "scanned": bool(caps), "backend": caps.get("backend"), "targets": caps.get("targets"), "version": caps.get("version")}
+            if image not in listed and source == "default":
+                row["engine"], row["source"] = None, "unknown"          # an image nobody listed: where its server is, nobody checked yet
+            rows.append(row)
         return rows
 
     @action(Level.READ)
@@ -724,9 +737,9 @@ class NodeService:
         if self._win:
             raise ActionFailed("images and engines are not available on Windows yet")
         known = {i for p in self.presets.values() for i in engines_mod.images_of(p)} | set(self.config.recipe_images)
-        if image not in known | set(self.launcher.engines.all()):
+        if image not in known | set(self.launcher.engines.all()) and not (self.config.engine_scan_unlisted and image in engines_mod.local_images(self.executor)):
             raise PermissionDenied(f"image '{image}' is not one the owner listed: it is used by no preset and is not in recipe_images; "
-                                   f"add a preset that uses it first (images: {', '.join(sorted(known)) or 'none'})")
+                                   f"add a preset that uses it first, or set engine_scan_unlisted: true in config.yaml (images: {', '.join(sorted(known)) or 'none'})")
         if image in self.config.engine_paths:
             raise ActionFailed(f"engine_paths in config.yaml already says where '{image}' keeps its engine ({self.config.engine_paths[image]}); that wins, edit it there")
         if path is not None and not (engine_path_ok(path) and engines_mod.looks_like_a_server(path)):
@@ -742,12 +755,15 @@ class NodeService:
         if found is None:
             raise ActionFailed(f"no engine at {path} inside '{image}'" if path else
                                f"no llama-server found in '{image}' (looked in: {', '.join(candidates)}); give its path as `path`. Nothing was changed.")
+        caps, caps_note = engines_mod.scan(self.executor, image, found)                  # what the engine can run: best effort, never a reason to refuse
+        if caps:
+            self.caps.set(image, engines_mod.local_images(self.executor).get(image, ""), found, caps)
         if found == ENGINE_BINARY:
             self.launcher.engines.remove(image)           # the default needs no entry, and an old entry for it would only confuse
-            return {"image": image, "engine": found, "source": "default", "registered": False, "checked": True,
+            return {"image": image, "engine": found, "source": "default", "registered": False, "checked": True, "caps": caps, "caps_note": caps_note or None,
                     "note": "this is where the node's own images keep the server: it is the default, so nothing needs registering"}
         before = self.launcher.engines.set(image, found)
-        return {"image": image, "engine": found, "source": "registered", "registered": True, "checked": True, "previous": before,
+        return {"image": image, "engine": found, "source": "registered", "registered": True, "checked": True, "previous": before, "caps": caps, "caps_note": caps_note or None,
                 "note": "the next load of a preset that uses this image runs it; running models are not touched. Undo: image_engine_forget"}
 
     @action(Level.PRESET)
