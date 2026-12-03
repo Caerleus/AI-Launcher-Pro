@@ -108,3 +108,9 @@ def test_a_profile_with_a_step_the_node_refuses_starts_nothing(make_service, mac
     with pytest.raises(Exception, match="step 2"):
         svc.dispatch("profile_load_start", {"profile": "duo"}, "t")
     assert set(svc.presets) == before and not docker.running
+
+
+def test_the_adhoc_id_never_ends_in_a_dash_after_cutting_the_name():
+    from ainode.presets import adhoc_id
+    assert adhoc_id("/mnt/models/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf") == "adhoc-swift-1-5-qwen3-8-27b"
+    assert adhoc_id("x.gguf") == "adhoc-x" and adhoc_id("---.gguf") == "adhoc-model"

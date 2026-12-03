@@ -181,7 +181,7 @@ class Preset(BaseModel):
 
 def adhoc_id(file: str) -> str:
     """The id of the preset the node builds for a model file (its name or its path) chosen from the page or a profile (`adhoc-<model name>`)."""
-    stem = re.sub(r"[^a-z0-9]+", "-", file.rsplit("/", 1)[-1].lower().removesuffix(".gguf")).strip("-")[:22] or "model"
+    stem = re.sub(r"[^a-z0-9]+", "-", file.rsplit("/", 1)[-1].lower().removesuffix(".gguf")).strip("-")[:22].strip("-") or "model"
     return f"adhoc-{stem}"
 
 
