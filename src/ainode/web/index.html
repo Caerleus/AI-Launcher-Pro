@@ -179,6 +179,7 @@
       <pre id="detailOut" aria-live="polite">Choose a view.</pre></section>
     <section class="card"><h2>Busiest processes</h2><pre id="procs"></pre></section>
     <section class="card"><h2>Audit log (last 15)</h2><pre id="audit"></pre></section>
+    <section class="card" id="pcieCard"><h2>PCIe errors</h2><div id="pcie"></div></section>
   </div>
   <dialog id="shellDlg" class="popup" aria-labelledby="shellDlgTitle">
     <div class="row"><h2 id="shellDlgTitle">Turn on shell access</h2><button id="shellDlgClose" type="button">Close</button></div>
@@ -487,6 +488,25 @@ function showDisks(d) {
   const th = d.thresholds; if (th) kids.push(el("div", "sub", "Yellow from " + th.warn_pct + " %, red from " + th.crit_pct + " %."));
   const heavy = [...(d.model_folders || []).map(f => [f.path + (f.complete ? "" : " (partial count)"), f.bytes]), ...(d.docker_images || []).map(i => ["image " + i.image, i.bytes])];
   if (heavy.length) { const t = el("div", "sub", "Taking the most room"); kids.push(t); heavy.sort((a, b) => b[1] - a[1]).slice(0, 8).forEach(h => kids.push(row(h[0], gib(h[1])))); }
+  fill(box, ...kids);
+}
+
+// ── PCIe errors (AER): the kernel's counters of every device that reports them, as errors in the last hour and since boot (node_pcie; read only) ──
+function showPcie(d) {
+  const box = $("pcie");
+  if (failed(box, d)) return;
+  if (!d.available) return fill(box, el("div", "none", d.note || NA));
+  const kids = [];
+  d.devices.forEach(v => {
+    const t = v.since_boot, h = v.last_hour, r = el("div", "row");
+    const right = el("span", "val", h.correctable + " in the last hour · " + t.correctable + " since boot "); right.append(tag(v.level));
+    r.append(el("span", "label", v.kind + " " + v.address), right); kids.push(r);
+    const types = Object.entries(v.types || {}).filter(([k, n]) => k !== "total" && n > 0).map(([k, n]) => k + " " + n).join(", ");
+    const bad = t.nonfatal + t.fatal ? t.nonfatal + " non-fatal, " + t.fatal + " fatal since boot" : "";
+    const detail = [types, bad].filter(Boolean).join(" · ");
+    if (detail) kids.push(el("div", "sub", detail));
+  });
+  kids.push(el("div", "note", "Sampled once an hour (" + d.samples + " kept). A few correctable errors are normal; yellow from the owner's pcie_warn_per_hour, red at any non-fatal or fatal error."));
   fill(box, ...kids);
 }
 
@@ -954,7 +974,7 @@ async function refresh() {
   if (busy) return; busy = true;
   try {
     const info = await api("node_info");                                // one probe first: an untrusted browser gets one 401, not six
-    const [status, disks, inv, procs, audit, inf, hist, net, presets, profiles, boot, engines] = await Promise.all([safe("node_status"), safe("node_disks"), safe("node_inventory"), safe("node_processes"), safe("audit_tail", { count: 15 }), safe("node_inference"), safe("node_history", { minutes: 30 }), safe("node_network"), safe("preset_list"), safe("profile_list"), safe("node_boot"), safe("image_engines")]);
+    const [status, disks, inv, procs, audit, inf, hist, net, presets, profiles, boot, engines, pcie] = await Promise.all([safe("node_status"), safe("node_disks"), safe("node_inventory"), safe("node_processes"), safe("audit_tail", { count: 15 }), safe("node_inference"), safe("node_history", { minutes: 30 }), safe("node_network"), safe("preset_list"), safe("profile_list"), safe("node_boot"), safe("image_engines"), safe("node_pcie")]);
     HIST = hist;
     $("login").hidden = true; $("app").hidden = false;
     $("dot").className = "up"; $("title").textContent = info.name ? info.name : "AI node";
@@ -963,7 +983,7 @@ async function refresh() {
     CTL.may = !!(info.ui_control && info.mode === "operational");
     $("setLan").disabled = $("setInternet").disabled = !CTL.may;
     safe("recipe_list").then(showRecipes).catch(() => {});
-    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showInference(inf); showCurves(); showNetwork(net);
+    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showInference(inf); showCurves(); showNetwork(net); showPcie(pcie);
     $("procs").textContent = procs.__error ? "Could not read: " + procs.__error : procs.output;
     $("audit").textContent = audit.__error ? "Could not read: " + audit.__error : audit.slice().reverse().map(a => a.ts + "  " + a.source + "  " + a.action + (a.ok ? "" : "  FAILED")).join("\n");
     $("updated").textContent = "Updated " + new Date().toLocaleTimeString();

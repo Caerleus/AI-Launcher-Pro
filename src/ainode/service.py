@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from pydantic import ValidationError, validate_call
 
-from . import __version__, buildinfo, cpumon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
+from . import __version__, buildinfo, cpumon, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
 from .audit import AuditLog
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, hwconfig, models as models_mod, shellaccess, storage as storage_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
@@ -102,6 +102,7 @@ class NodeService:
         self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
         self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file)
         self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
+        self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
         self._last_counters: dict[str, dict] = {}
         self.prefs = netcheck.Prefs(config.prefs_file, {"network_lan": config.network_check_lan, "network_internet": config.network_check_internet})
         self.network = netcheck.NetworkMonitor(config.network_check_interval_seconds, self.prefs, self._check_lan,
@@ -216,7 +217,7 @@ class NodeService:
                 "gpus": gpus,
                 "gpus_not_configured": self._gpus_not_configured(),       # cards the machine has that config.yaml does not use yet: shown, never enabled
                 "cpu": (cpu := self._win.cpu_status() if self._win else self.cpu_monitor.read()),
-                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
+                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
                 "sensors": hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None,
                 **({} if docker.ok else {"error": docker.stderr.strip() or f"docker exit code {docker.returncode}"})}
 
@@ -326,6 +327,12 @@ class NodeService:
         docker = {"root": root, "disk": disk, "disk_kind": kinds.get(disk) if disk else None} if root else None
         out = {**report, "swap": swaps, "docker": docker, **({"smart_note": smart_note} if smart_note else {})}
         return {**out, "warnings": storage_mod.warnings({**out, "disks": out["disks"]})}
+
+    @action(Level.READ)
+    def node_pcie(self) -> dict:
+        """PCIe error counters (AER) of every device that reports them: totals since boot, errors in the last hour and the last 24 hours, and a level (ok, warn from
+        `pcie_warn_per_hour` correctable errors in an hour, crit for any non-fatal or fatal error), worst first. Sampled once an hour and kept in `pcie_file`. Reads only."""
+        return self.pcie.report()
 
     @action(Level.READ)
     def node_disks(self) -> dict:
@@ -448,6 +455,7 @@ class NodeService:
     def sample(self) -> dict:
         """One flat reading for the history (called by the sampler thread, never by a client)."""
         values: dict[str, Any] = {}
+        self.pcie.poll()                                       # takes a sample only when an hour has passed since the last one
         gpus, _, _ = self._gpu_readings()
         for g in gpus:
             if g.get("available") is False:

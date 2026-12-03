@@ -70,6 +70,10 @@ health_interval_seconds: 2
 # history_interval_seconds: 15
 # history_hours: 24
 # history_file: history.jsonl
+# PCIe errors (AER): the node reads the kernel's counters of every device once an hour and keeps the samples in pcie_file (empty = memory only). A device
+# is "warn" from pcie_warn_per_hour correctable errors in the last hour (a few isolated ones are normal) and "crit" at any non-fatal or fatal error.
+# pcie_warn_per_hour: 20
+# pcie_file: pcie_errors.jsonl
 # Start model servers with --metrics so the page can show tokens per second, queue and context-memory use (read at the next model load).
 # model_metrics: false
 

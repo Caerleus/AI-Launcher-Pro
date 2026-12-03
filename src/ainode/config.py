@@ -128,7 +128,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "ssh_sources"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "ssh_sources"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -383,6 +383,8 @@ class NodeConfig:
     history_interval_seconds: int = 15           # seconds between samples for the page's curves; 0 = no history
     history_hours: int = 24                      # how far back the readings are kept (1 to 168)
     history_file: Path | None = None             # where they are kept on disk so a restart finds them again (history.jsonl); None = memory only
+    pcie_warn_per_hour: int = 20                 # correctable PCIe errors in the last hour from which a device is "warn" (any non-fatal or fatal error is "crit")
+    pcie_file: Path | None = None                # where the hourly PCIe error samples are kept so a restart finds them again (pcie_errors.jsonl); None = memory only
     base_dir: Path = Path(".")                   # the folder of config.yaml (where service.log lives on Windows)
 
     def spec_for(self, card: str) -> GpuSpec:
@@ -606,6 +608,14 @@ def load_config(path: str | Path) -> NodeConfig:
         history_name = None
     elif not isinstance(history_name, str):
         raise ConfigError("history_file must be a file name (default history.jsonl), or empty to keep the readings in memory only")
+    pcie_warn = raw.get("pcie_warn_per_hour", 20)
+    if isinstance(pcie_warn, bool) or not isinstance(pcie_warn, int) or not 1 <= pcie_warn <= 100000:
+        raise ConfigError("pcie_warn_per_hour must be a whole number of errors per hour between 1 and 100000 (default 20)")
+    pcie_name = raw.get("pcie_file", "pcie_errors.jsonl")
+    if pcie_name in (None, "", False):
+        pcie_name = None
+    elif not isinstance(pcie_name, str):
+        raise ConfigError("pcie_file must be a file name (default pcie_errors.jsonl), or empty to keep the samples in memory only")
     net_interval = raw.get("network_check_interval_seconds", 900)
     if isinstance(net_interval, bool) or not isinstance(net_interval, int) or not (net_interval == 0 or 60 <= net_interval <= 86400):
         raise ConfigError("network_check_interval_seconds must be 0 (no checks) or a whole number of seconds between 60 and 86400 (default 900)")
@@ -788,6 +798,8 @@ def load_config(path: str | Path) -> NodeConfig:
         history_interval_seconds=history_interval,
         history_hours=history_hours,
         history_file=(base / history_name).resolve() if history_name else None,
+        pcie_warn_per_hour=pcie_warn,
+        pcie_file=(base / pcie_name).resolve() if pcie_name else None,
         network_check_interval_seconds=net_interval,
         network_check_lan=raw.get("network_check_lan", True),
         network_check_internet=raw.get("network_check_internet", True),
