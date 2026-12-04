@@ -37,6 +37,7 @@ def test_ui_page_is_served(client_for):
     _, c = client_for(token="s3cret")
     r = c.get("/ui")
     assert r.status_code == 200 and "AI node" in r.text
+    assert r.headers["cache-control"] == "no-cache"                                   # a browser must not show the page of the node's previous version
 
 
 def test_rest_read_and_level_one(client_for):

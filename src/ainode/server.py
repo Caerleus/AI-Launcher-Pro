@@ -174,7 +174,8 @@ def build_app(service: NodeService):
 
     @mcp.custom_route("/ui", methods=["GET"])
     async def ui(request: Request):
-        return HTMLResponse(resources.files("ainode").joinpath("web/index.html").read_text(encoding="utf-8"))
+        return HTMLResponse(resources.files("ainode").joinpath("web/index.html").read_text(encoding="utf-8"),
+                            headers={"Cache-Control": "no-cache"})                         # the page changes with the node's version: the browser asks again every time
 
     def share_denied(request: Request, action: str, args: dict):
         """None when the door is open to this request, else the JSON response to give. Every refusal and every use is audited; the token itself never is."""
