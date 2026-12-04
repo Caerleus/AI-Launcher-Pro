@@ -128,7 +128,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "ssh_sources"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "ssh_sources"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -387,6 +387,8 @@ class NodeConfig:
     adhoc_port_start: int = 8200                 # model_load_start gives a model of its own choosing the first free port from here up (presets keep their own ports)
     adhoc_context: int = 0                       # the context model_load_start uses when none is asked for: 0 = the engine fits it to the memory of the cards (up to what the model was trained for)
     adhoc_cache_type: str = "q8_0"               # the KV cache type (--cache-type-k and -v) model_load_start uses
+    adhoc_fit_min_context: int = 32768           # when the context is 0 the engine fits it to memory but never below this many tokens (--fit-ctx): it gives up context before it moves layers to the CPU
+    adhoc_fit_margin_mb: int = 1024              # video memory the fit leaves free on every card, in MiB (--fit-target)
     model_folders: tuple[str, ...] = ()          # more folders for model_search to look in, besides the ones the presets list (absolute paths)
     model_search_depth: int = 3                  # how many levels of sub-folders model_search goes down in each folder
     model_headers_file: Path | None = None       # where what each .gguf header says is kept (model_headers.json); None = memory only
@@ -671,6 +673,12 @@ def load_config(path: str | Path) -> NodeConfig:
     adhoc_context = raw.get("adhoc_context", 0)
     if isinstance(adhoc_context, bool) or not isinstance(adhoc_context, int) or not (adhoc_context == 0 or 512 <= adhoc_context <= 1_048_576):
         raise ConfigError("adhoc_context must be 0 (the engine fits it to memory) or a whole number of tokens between 512 and 1048576")
+    adhoc_fit_ctx = raw.get("adhoc_fit_min_context", 32768)
+    if isinstance(adhoc_fit_ctx, bool) or not isinstance(adhoc_fit_ctx, int) or not 512 <= adhoc_fit_ctx <= 1_048_576:
+        raise ConfigError("adhoc_fit_min_context must be a whole number of tokens between 512 and 1048576 (default 32768)")
+    adhoc_fit_margin = raw.get("adhoc_fit_margin_mb", 1024)
+    if isinstance(adhoc_fit_margin, bool) or not isinstance(adhoc_fit_margin, int) or not 0 <= adhoc_fit_margin <= 16384:
+        raise ConfigError("adhoc_fit_margin_mb must be a whole number of MiB between 0 and 16384 (default 1024)")
     adhoc_cache = raw.get("adhoc_cache_type", "q8_0")
     if not isinstance(adhoc_cache, str) or not re.fullmatch(r"[a-z0-9_]{2,8}", adhoc_cache):
         raise ConfigError("adhoc_cache_type must be a cache type such as f16, q8_0 or q4_0")
@@ -837,6 +845,8 @@ def load_config(path: str | Path) -> NodeConfig:
         adhoc_port_start=adhoc_port,
         adhoc_context=adhoc_context,
         adhoc_cache_type=adhoc_cache,
+        adhoc_fit_min_context=adhoc_fit_ctx,
+        adhoc_fit_margin_mb=adhoc_fit_margin,
         model_folders=tuple(dict.fromkeys(f.rstrip("/") or "/" for f in model_folders)),
         model_search_depth=search_depth,
         model_headers_file=(base / headers_name).resolve() if headers_name else None,

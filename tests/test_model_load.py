@@ -311,7 +311,8 @@ def test_no_context_asked_lets_the_engine_fit_it_and_a_number_is_used_as_it_is(m
     f = model(tmp_path)
     auto = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
     cmd = auto["command"]
-    assert cmd[cmd.index("--ctx-size") + 1] == "32768" and cmd[-2:] == ["--ctx-size", "0"]           # the node's own value, then the preset's 0: the last wins
+    assert cmd[cmd.index("--ctx-size") + 1] == "32768" and cmd[cmd.index("--ctx-size", cmd.index("--ctx-size") + 1) + 1] == "0"           # the node's own value, then the preset's 0: the last wins
+    assert cmd[len(cmd) - 1 - cmd[::-1].index("-ngl") + 1] == "auto" and cmd[cmd.index("--fit-ctx") + 1] == "32768" and cmd[cmd.index("--fit-target") + 1] == "1024"   # the engine's fit needs -ngl auto (with 99 it gives up)
     fixed = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "context": 16384}, "test")
     assert fixed["context_fit"] is False and fixed["context"] == 16384 and "0" != fixed["command"][fixed["command"].index("--ctx-size") + 1]
     assert svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "context": 0}, "test")["context_fit"] is True
@@ -378,3 +379,20 @@ def test_an_old_header_cache_entry_without_the_mtp_key_is_read_again(tmp_path):
     st = f.stat()
     (tmp_path / "cache.json").write_text(_json.dumps({str(f): {"size": st.st_size, "mtime": st.st_mtime, "header": {"ok": True, "architecture": "llama"}}}))
     assert search([(str(tmp_path), "config")], 1, old, {})["models"][0]["mtp_layers"] == 1 and len(calls) == 1
+
+
+def test_fit_asks_the_engine_to_keep_layers_on_the_gpu_and_leaves_memory_free(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    assert svc._fit_args("cpu") == ["--ctx-size", "0"]                                      # no card, nothing to fit
+    assert svc._fit_args("1") == ["--ctx-size", "0", "-ngl", "auto", "--fit-ctx", "32768", "--fit-target", "1024"]
+
+
+def test_a_fitted_load_reports_the_context_the_engine_really_took(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path)
+    svc._http_get = lambda host, port, path: (200, '[{"id": 0, "n_ctx": 78080, "is_processing": false}]') if path == "/slots" else (200, "{}")
+    f = model(tmp_path)
+    fit = wait(svc, svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1"}, "test")["job_id"])
+    assert fit["result"]["context"] == 78080 and fit["result"]["context_fit"] is True               # not the 32768 the plan allowed at most
+    svc.dispatch("preset_stop", {"preset": fit["result"]["preset"]}, "test")
+    fixed = wait(svc, svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1", "context": 16384}, "test")["job_id"])
+    assert fixed["result"]["context"] == 16384 and "context_fit" not in fixed["result"]            # a number asked for is the number

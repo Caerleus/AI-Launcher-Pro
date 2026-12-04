@@ -620,6 +620,12 @@ class NodeService:
         return image in listed or self.config.engine_scan_unlisted
 
     # ── choosing an engine and a model: look first, then load ────────────────────────────────────
+    def _fit_args(self, gpus: str) -> list[str]:
+        """Context 0 on cards: `-ngl auto` lets the engine's own fit work (with `-ngl 99` it gives up), `--fit-ctx` makes it give up context before it moves layers to the CPU, `--fit-target` keeps video memory free."""
+        if gpus == "cpu":
+            return ["--ctx-size", "0"]
+        return ["--ctx-size", "0", "-ngl", "auto", "--fit-ctx", str(self.config.adhoc_fit_min_context), "--fit-target", str(self.config.adhoc_fit_margin_mb)]
+
     def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None, mtp: bool = False) -> dict:
         """Everything model_load_preview shows and model_load_start checks: the model (one model_search found), the engine image, the cards, what the image can run on them,
         and the exact `docker run`. `errors` stop a load, `warnings` do not. Nothing runs and nothing is written, except that an image never looked into is looked into once."""
@@ -710,7 +716,7 @@ class NodeService:
         try:
             preset = Preset(id=pid, description=f"{row['file']} on {image} (chosen from the node, not a preset file)", file=row["file"], folders=[row["folder"]], image=image,
                             port=port, context=shown, context_max=trained or 1_048_576,
-                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (["--ctx-size", "0"] if fit else []) + (["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"] if mtp else []))
+                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (self._fit_args(gpus) if fit else []) + (["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"] if mtp else []))
             plan = self.launcher.plan_preset(preset, gpus, shown)
         except BadRequest as e:
             raise BadArguments(str(e)) from None
@@ -812,6 +818,11 @@ class NodeService:
                     self.presets.pop(preset.id, None)
                 raise
             self._learn(image, image_id, arch, file_key, None)
+            if out["context_fit"]:                                         # the plan only knew the limit: say what the engine really took
+                slots = self._http_get(self._probe_host(), plan.host_port, "/slots")
+                info = inference.parse_slots(slots[1]) if slots and slots[0] == 200 else None
+                if info and info["context"]:
+                    result = {**result, "context": info["context"], "context_fit": True}
             return result
         job = self.jobs.start("model_load_start", work, on_finish=lambda j: self.audit.record(source="job", action=f"model_load_start.{j.id}", args={"file": preset.file, "image": image, "gpus": gpus},
                                                                                               ok=j.error is None, error=j.error), start_now=False)
