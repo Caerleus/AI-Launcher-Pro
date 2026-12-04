@@ -45,6 +45,8 @@ gpus:
 # adhoc_context: 0           # the context it uses when none is asked for: 0 = the engine fits it to the memory of the cards (up to what the model was trained for); or a number of tokens
 # adhoc_fit_min_context: 32768  # with context 0 the engine fits the context to memory but never below this (it gives up context before it moves layers to the CPU)
 # adhoc_fit_margin_mb: 1024      # video memory (MiB) the fit leaves free on every card
+# adhoc_cache_ram_mb: 0          # the prompt cache in RAM (--cache-ram, MiB) a model loaded from the node gets when none is asked for: 0 = off. A ceiling, not a reservation
+# adhoc_cache_ram_choices_mb: [0, 2048, 8192, 16384]   # the sizes the page offers for it
 # engine_rescan_retry_seconds: 600  # after a failed look inside an engine image, wait this long before running the image again to look (0 = every time)
 # adhoc_cache_type: q8_0     # the KV cache type (--cache-type-k and --cache-type-v) it uses: f16, q8_0, q4_0 ...
 # cpu_threads: 4             # --threads for models on the cpu (preset gpu: "cpu"); default: physical cores - 1, never more than the cores

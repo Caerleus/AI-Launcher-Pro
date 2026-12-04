@@ -165,3 +165,15 @@ def test_profile_list_says_when_a_free_step_has_lost_its_file_or_its_image(make_
     docker.images.discard("img906")                                                                  # and the engine image was removed
     problems = svc.dispatch("profile_list", {}, "test")[0]["problems"]
     assert any("model file" in p and "not there" in p for p in problems) and any("img906" in p and "not on this machine" in p for p in problems)
+
+
+def test_a_free_step_keeps_its_prompt_cache_and_a_preset_step_refuses_one(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path)
+    f = model(tmp_path)
+    svc.dispatch("profile_save", {"id": "ram", "steps": [free(f, cache_ram=4096)]}, "test")
+    assert svc.dispatch("profile_list", {}, "test")[0]["steps"][0]["cache_ram"] == 4096
+    res = wait(svc, svc.dispatch("profile_load_start", {"profile": "ram"}, "test")["job_id"])
+    assert res["state"] == "done"
+    assert any(c[:2] == ("docker", "run") and "--cache-ram" in c and c[c.index("--cache-ram") + 1] == "4096" for c in docker.calls)
+    with pytest.raises(Exception, match="belong to a step with a file"):
+        Profile.model_validate({"id": "x", "steps": [{"preset": "p", "gpu": "0", "cache_ram": 1024}]})

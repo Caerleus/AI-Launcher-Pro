@@ -328,7 +328,7 @@ def test_the_cache_type_is_used_for_keys_and_values(make_service, machine, tmp_p
 
 def test_options_say_the_defaults(make_service, machine, tmp_path):
     svc, _ = svc_for(make_service, machine, tmp_path)
-    assert svc.dispatch("model_load_options", {}, "test")["defaults"] == {"context": 0, "cache": "q8_0"}
+    assert svc.dispatch("model_load_options", {}, "test")["defaults"] == {"context": 0, "cache": "q8_0", "cache_ram": 0, "cache_ram_choices": [0, 2048, 8192, 16384]}
 
 
 def mtp_model(tmp_path):
@@ -434,3 +434,25 @@ def test_a_profile_looks_up_the_models_and_the_images_once_for_all_its_free_step
     wait(svc, svc.dispatch("profile_load_start", {"profile": "two"}, "test")["job_id"])
     assert len(searches) == 1
     assert sum(1 for c in docker.calls if c[:2] == ("docker", "images")) <= 2                       # not one `docker images` per step
+
+
+def test_the_prompt_cache_in_ram_is_off_unless_asked_and_a_number_is_its_ceiling(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path)
+    f = model(tmp_path)
+    off = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    cmd = off["command"]
+    assert off["cache_ram"] == 0 and cmd[cmd.index("--cache-ram") + 1] == "0"                  # llama.cpp's own default is 8 GiB on: off has to be said
+    on = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "cache_ram": 8192}, "test")
+    assert on["cache_ram"] == 8192 and on["command"][on["command"].index("--cache-ram") + 1] == "8192"
+    for bad in (-1, 2_000_000, "8g"):
+        with pytest.raises(Exception, match="cache_ram"):
+            svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "cache_ram": bad}, "test")
+
+
+def test_the_node_default_for_the_prompt_cache_comes_from_the_config(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path, adhoc_cache_ram_mb=4096, adhoc_cache_ram_choices_mb=[0, 4096])
+    f = model(tmp_path)
+    r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert r["cache_ram"] == 4096
+    assert svc.dispatch("model_load_options", {}, "test")["defaults"]["cache_ram_choices"] == [0, 4096]
+    assert svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "cache_ram": 0}, "test")["cache_ram"] == 0      # asking for off wins over the default

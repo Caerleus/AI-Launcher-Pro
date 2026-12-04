@@ -162,6 +162,7 @@
         <label class="grow chmodel">Model <select id="chModel"></select></label>
         <label>Context <select id="chCtx"></select></label>
         <label>Cache (K / V) <select id="chCache"><option value="f16">Native (f16)</option><option value="q8_0">q8 / q8</option><option value="q4_0">q4 / q4</option></select></label>
+        <label>Prompt cache (RAM) <select id="chRam"></select></label>
         <label class="chpick"><input id="chMoe" type="checkbox"> Experts in RAM (-cmoe)</label>
         <label class="chpick"><input id="chMtp" type="checkbox"> MTP head (--spec-type draft-mtp)</label>
         <button id="chLoad" class="primary" type="submit" disabled>Load</button><button id="chRefresh" type="button">Refresh lists</button>
@@ -868,6 +869,9 @@ function profGpus(presetId) {
   return some.length ? some : all;
 }
 const CACHES = [["f16", "Native (f16)"], ["q8_0", "q8 / q8"], ["q4_0", "q4 / q4"]];
+function ramItems(choices) {                                               // the prompt cache sizes the node offers (MiB); 0 is off
+  return (choices && choices.length ? choices : [0]).map(n => [String(n), n === 0 ? "Off" : n % 1024 === 0 ? n / 1024 + " GB" : n + " MB"]);
+}
 function profStep(step) {
   const row = el("div", "benchform"), kind = el("select"), del = el("button", "", "Remove step"), lab = (t, c, cls) => { const l = el("label", cls || "", t); l.append(c); return l; };
   kind.replaceChildren(new Option("A preset", "preset"), new Option("A model file", "file"));
@@ -883,7 +887,7 @@ function profStep(step) {
   const byPreset = [lab("Preset ", preset), lab("Runs on ", gpu), lab("Context ", ctx)];
   // a model file: the engine, the model and every setting chosen here, as in Load any model
   const o = PROF.opts && !PROF.opts.__error ? PROF.opts : { images: [], models: [], cards: [] };
-  const image = el("select"), model = el("select"), fctx = el("select"), cache = el("select"), moe = document.createElement("input"), mtp = document.createElement("input"), cardsBox = el("div", "acts chcards");
+  const image = el("select"), model = el("select"), fctx = el("select"), cache = el("select"), ram = el("select"), moe = document.createElement("input"), mtp = document.createElement("input"), cardsBox = el("div", "acts chcards");
   const pick = (sel, items, keep) => { const opts = items.map(([v, t]) => new Option(t, v)); if (keep && !items.some(i => i[0] === keep)) opts.push(new Option(keep.split("/").pop(), keep)); sel.replaceChildren(...opts); if (keep) sel.value = keep; };
   if (free) { pick(image, [], step.image); pick(model, [], step.file); }          // what was saved stays selected until the lists for its cards arrive
   const fillCtx = () => { const m = o.models.find(x => x.path === model.value), keep = fctx.value; pick(fctx, ctxItems(m && m.context_length)); fctx.value = [...fctx.options].some(x => x.value === keep) ? keep : "0"; };
@@ -892,6 +896,8 @@ function profStep(step) {
   const autoMtp = () => { if (!mtpTouched) { const m = o.models.find(x => x.path === model.value); mtp.checked = !!(m && m.mtp_layers); } };
   model.addEventListener("change", () => { fillCtx(); autoMtp(); });
   pick(cache, CACHES); cache.value = (step && step.cache) || (PROF.opts && PROF.opts.defaults ? PROF.opts.defaults.cache : "q8_0");
+  const ramDef = PROF.opts && PROF.opts.defaults ? PROF.opts.defaults : {}, ramNow = String(step && step.cache_ram !== undefined ? step.cache_ram : ramDef.cache_ram || 0);
+  pick(ram, ramItems(ramDef.cache_ram_choices)); if (![...ram.options].some(x => x.value === ramNow)) ram.append(new Option(ramItems([+ramNow])[0][1], ramNow)); ram.value = ramNow;
   moe.type = mtp.type = "checkbox"; moe.checked = !!(step && step.cpu_moe); mtp.checked = !!(step && step.mtp);
   const have = ((free && step.gpu) || "").split(",");
   PROF.cards.forEach(g => { const c = String(g.card), i = document.createElement("input"), l = el("label", "", "GPU " + c); i.type = "checkbox"; i.value = c; i.checked = have.includes(c); l.prepend(i); cardsBox.append(l); });
@@ -915,7 +921,7 @@ function profStep(step) {
   cardsBox.addEventListener("change", ev => { if (ev.target.value === "cpu" && ev.target.checked) cardsBox.querySelectorAll("input").forEach(i => { if (i !== ev.target) i.checked = false; }); else if (ev.target.checked) cpu.checked = false; reload(); });
   image.addEventListener("change", reload);
   mtp.addEventListener("change", () => { mtpTouched = true; });
-  const byFile = [grp, lab("Engine ", image, "grow"), lab("Model ", model, "grow chmodel"), lab("Context ", fctx), lab("Cache (K / V) ", cache), moeL, mtpL];
+  const byFile = [grp, lab("Engine ", image, "grow"), lab("Model ", model, "grow chmodel"), lab("Context ", fctx), lab("Cache (K / V) ", cache), lab("Prompt cache (RAM) ", ram), moeL, mtpL];
   const show = () => { byPreset.forEach(n => n.hidden = kind.value !== "preset"); byFile.forEach(n => n.hidden = kind.value !== "file"); };
   kind.addEventListener("change", () => { show(); if (kind.value === "file") reload(); }); show(); if (free) reload();
   del.type = "button"; del.addEventListener("click", () => row.remove());
@@ -923,7 +929,7 @@ function profStep(step) {
   row._read = () => {
     if (kind.value === "preset") return { preset: preset.value, gpu: gpu.value, ...(ctx.value ? { context: +ctx.value } : {}) };
     const on = [...cardsBox.querySelectorAll("input:checked")].map(i => i.value), cards = on.includes("cpu") ? "cpu" : on.sort((a, b) => a - b).join(",");
-    return { file: model.value, image: image.value, gpu: cards, context: +fctx.value, cache: cache.value, ...(moe.checked ? { cpu_moe: true } : {}), ...(mtp.checked ? { mtp: true } : {}) };
+    return { file: model.value, image: image.value, gpu: cards, context: +fctx.value, cache: cache.value, cache_ram: +ram.value, ...(moe.checked ? { cpu_moe: true } : {}), ...(mtp.checked ? { mtp: true } : {}) };
   };
   return row;
 }
@@ -959,13 +965,14 @@ $("profClose").addEventListener("click", () => $("prof").close());
 $("profForm").addEventListener("submit", profSave);
 
 // ── Load any model: pick the cards, then the engine and model that can run on them (model_load_options), check (model_load_preview), load (model_load_start) ──
-const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false, ctxTouched: false, cacheTouched: false, mtpTouched: false };
+const CH = { opts: null, cardsSig: "", seq: 0, optSeq: 0, ok: false, may: false, ctxTouched: false, cacheTouched: false, ramTouched: false, mtpTouched: false };
 function chPicked() { return [...document.querySelectorAll("#chCards input:checked")].map(i => i.value); }
 function chCards() { const c = chPicked(); return c.includes("cpu") ? "cpu" : c.sort((a, b) => a - b).join(","); }
 function chArgs() {
   const a = { file: $("chModel").value, image: $("chImage").value, gpus: chCards() };
   if ($("chCtx").value !== "") a.context = +$("chCtx").value;
   a.cache = $("chCache").value;
+  if ($("chRam").value !== "") a.cache_ram = +$("chRam").value;
   if ($("chMoe").checked) a.cpu_moe = true;
   if ($("chMtp").checked) a.mtp = true;
   return a;
@@ -1006,6 +1013,11 @@ function chContexts() {                                                    // wh
   if (CH.ctxTouched && [...$("chCtx").options].some(o => o.value === keep)) $("chCtx").value = keep;
   else if (r && !r.__error) { const want = String(r.defaults.context); $("chCtx").value = [...$("chCtx").options].some(o => o.value === want) ? want : "0"; }
   if (r && !r.__error && !CH.cacheTouched) $("chCache").value = r.defaults.cache;
+  if (r && !r.__error) {                                                   // the sizes the node offers; the node's own default until one is picked
+    const keep = $("chRam").value;
+    chSet($("chRam"), ramItems(r.defaults.cache_ram_choices), "");
+    $("chRam").value = CH.ramTouched && [...$("chRam").options].some(o => o.value === keep) ? keep : String(r.defaults.cache_ram || 0);
+  }
 }
 function chGrow(r) {                                                       // a model too big for the cards picked: add the other cards this engine can run, one at a time, until it fits
   const img = r.images.find(i => i.image === $("chImage").value), all = r.models.find(x => x.path === $("chModel").value);
@@ -1042,6 +1054,7 @@ async function chCheck() {
   if (a.mtp) p.mtp = "true";
   if (a.context !== undefined) p.context = a.context;
   p.cache = a.cache;
+  if (a.cache_ram !== undefined) p.cache_ram = a.cache_ram;
   const r = await safe("model_load_preview", p);
   if (seq !== CH.seq) return;                                              // an older answer arriving late
   const line = (text, color) => { const n = el("div", "note", text); if (color) n.style.color = color; return n; };
@@ -1058,6 +1071,7 @@ $("chImage").addEventListener("change", () => CH.opts && !CH.opts.__error ? chRe
 $("chModel").addEventListener("change", () => { chContexts(); return CH.opts && !CH.opts.__error && chCards() && chCards() !== "cpu" ? chGrow(CH.opts) : chCheck(); });
 $("chCtx").addEventListener("change", () => { CH.ctxTouched = true; chCheck(); });
 $("chCache").addEventListener("change", () => { CH.cacheTouched = true; chCheck(); });
+$("chRam").addEventListener("change", () => { CH.ramTouched = true; chCheck(); });
 $("chMoe").addEventListener("change", chCheck);
 $("chMtp").addEventListener("change", () => { CH.mtpTouched = true; chCheck(); });
 $("chRefresh").addEventListener("click", () => chOptions(false));

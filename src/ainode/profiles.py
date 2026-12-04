@@ -34,13 +34,14 @@ class Step(BaseModel):
     cache: str | None = Field(default=None, pattern=r"^[a-z0-9_]{2,8}$")
     cpu_moe: bool = False
     mtp: bool = False
+    cache_ram: int | None = Field(default=None, ge=0, le=1_048_576)   # free step: the prompt cache in RAM, MiB (0 = off; none = the node's adhoc_cache_ram_mb)
 
     @model_validator(mode="after")
     def _kind(self) -> "Step":
         if (self.preset is None) == (self.file is None):
             raise ValueError("a step has either a preset or a file with an image, not both and not neither")
-        if self.file is None and (self.image or self.cache or self.cpu_moe or self.mtp):
-            raise ValueError("image, cache, cpu_moe and mtp belong to a step with a file; a preset step keeps the preset's own settings")
+        if self.file is None and (self.image or self.cache or self.cpu_moe or self.mtp or self.cache_ram is not None):
+            raise ValueError("image, cache, cpu_moe, mtp and cache_ram belong to a step with a file; a preset step keeps the preset's own settings")
         if self.file is not None and not self.image:
             raise ValueError("a step with a file needs an image (the engine)")
         if self.file is not None and self.context is not None and not (self.context == 0 or 512 <= self.context <= 1_048_576):

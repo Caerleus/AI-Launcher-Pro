@@ -628,7 +628,7 @@ class NodeService:
         return ["--ctx-size", "0", "-ngl", "auto", "--fit-ctx", str(self.config.adhoc_fit_min_context), "--fit-target", str(self.config.adhoc_fit_margin_mb)]
 
     def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None, mtp: bool = False,
-                       models: list[dict] | None = None, local: dict[str, str] | None = None) -> dict:
+                       cache_ram: int | None = None, models: list[dict] | None = None, local: dict[str, str] | None = None) -> dict:
         """Everything model_load_preview shows and model_load_start checks: the model (one model_search found), the engine image, the cards, what the image can run on them,
         and the exact `docker run`. `errors` stop a load, `warnings` do not. Nothing runs and nothing is written, except that an image never looked into is looked into once.
         `models` (what model_search lists) and `local` (the images on the machine) are looked up here unless the caller, a profile with several steps, gives them."""
@@ -638,6 +638,9 @@ class NodeService:
             raise BadArguments("file, image and gpus must be text")
         errors: list[str] = []
         warnings: list[str] = []
+        ram = self.config.adhoc_cache_ram_mb if cache_ram is None else cache_ram
+        if isinstance(ram, bool) or not isinstance(ram, int) or not 0 <= ram <= 1_048_576:
+            raise BadArguments("cache_ram must be a whole number of MiB between 0 (off) and 1048576")
         row = next((m for m in (models if models is not None else self.model_search()["models"]) if m["path"] == file), None)
         if row is None:
             raise BadArguments("file must be the path of a model that model_search lists (it looks only in the preset folders and model_folders)")
@@ -727,7 +730,7 @@ class NodeService:
         try:
             preset = Preset(id=pid, description=f"{row['file']} on {image} (chosen from the node, not a preset file)", file=row["file"], folders=[row["folder"]], image=image,
                             port=port, context=shown, context_max=trained or 1_048_576,
-                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (self._fit_args(gpus) if fit else []) + (["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"] if mtp else []))
+                            cache={"k": ctype, "v": ctype}, args=(["-cmoe"] if cpu_moe else []) + (self._fit_args(gpus) if fit else []) + (["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"] if mtp else []) + ["--cache-ram", str(ram)])
             plan = self.launcher.plan_preset(preset, gpus, shown)
         except BadRequest as e:
             raise BadArguments(str(e)) from None
@@ -736,16 +739,16 @@ class NodeService:
         except ValueError as e:                                          # a cache type or context the preset rules refuse
             raise BadArguments(str(e).splitlines()[-1] if str(e) else "the choice was refused") from None
         return {"ok": not errors, "errors": errors, "warnings": warnings, "preset": pid, "file": row["file"], "architecture": arch, "image": image, "backend": backend,
-                "cards": list(cards), "families": families, "context": shown, "context_fit": fit, "cache": ctype, "port": port, "engine": engine or ENGINE_BINARY,
+                "cards": list(cards), "families": families, "context": shown, "context_fit": fit, "cache": ctype, "cache_ram": ram, "port": port, "engine": engine or ENGINE_BINARY,
                 "engine_can_run": ({k: caps[k] for k in ("backend", "targets", "version")} if caps else None), "_preset": preset, "_plan": plan}
 
     @action(Level.READ)
-    def model_load_preview(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None, mtp: bool = False) -> dict:
+    def model_load_preview(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None, mtp: bool = False, cache_ram: int | None = None) -> dict:
         """What loading this model with this engine would do, and whether it can work, before anything starts. `file` is a `path` from `model_search`, `image` an image from `image_engines`,
-        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (0 = the engine fits it to the memory of the cards, up to what the model was trained for; default `adhoc_context`, which is 0 unless the owner set a number), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) and `mtp` (use the MTP head of a model that has one: `--spec-type draft-mtp`) are optional. The answer has `ok`, `errors`
+        `gpus` one card ('1'), several ('1,2': the cards work together, layers split between them), 'both' (every configured card) or 'cpu'. `context` (0 = the engine fits it to the memory of the cards, up to what the model was trained for; default `adhoc_context`, which is 0 unless the owner set a number), `cpu_moe` (keep a mixture-of-experts model's experts in RAM: `-cmoe`) and `cache` (KV cache type, default `adhoc_cache_type`) and `mtp` (use the MTP head of a model that has one: `--spec-type draft-mtp`) and `cache_ram` (the prompt cache in RAM, `--cache-ram`, in MiB: 0 = off, the default `adhoc_cache_ram_mb`; it is a ceiling that fills as prompts are stored, and a repeated prompt prefix is then not computed again) are optional. The answer has `ok`, `errors`
         (they stop a load: the engine is built for another GPU family or backend, an architecture the engine did not know, a model larger than the cards' memory), `warnings`, the `cards` with their GPU
         `families`, what the `engine_can_run` (backend, GPU families, version), the `port` and the exact `command`. An image the node never looked into is looked into once (no network, no GPU)."""
-        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache, mtp)
+        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache, mtp, cache_ram)
         plan = out.pop("_plan")
         out.pop("_preset")
         out["command"] = list(plan.argv)
@@ -797,14 +800,16 @@ class NodeService:
         capacity = sum(total) if total and all(total) else None
         models = [{**m, "fits": None if capacity is None else m["size_bytes"] <= capacity * 0.98} for m in self.model_search()["models"] if m["kind"] != "mmproj"]
         return {"gpus": gpus, "cards": cards, "images": images, "models": models, "vram_bytes": capacity,
-                "defaults": {"context": self.config.adhoc_context, "cache": self.config.adhoc_cache_type}}
+                "defaults": {"context": self.config.adhoc_context, "cache": self.config.adhoc_cache_type, "cache_ram": self.config.adhoc_cache_ram_mb,
+                             "cache_ram_choices": list(self.config.adhoc_cache_ram_choices_mb)}}
 
     @action(Level.PRESET)
-    def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None, mtp: bool = False) -> dict:
+    def model_load_start(self, file: str, image: str, gpus: str, context: int | None = None, cpu_moe: bool = False, cache: str | None = None, mtp: bool = False, cache_ram: int | None = None) -> dict:
         """Load a model with the engine and the cards you choose, without a preset file: the same checks as `model_load_preview` (a load with `errors` is refused), then the load of a preset the
         node builds for this one (`adhoc-<model>`, kept until the node restarts; stop it with `preset_stop`, reload it with this action). Containers that hold those cards are removed first.
-        Returns a job_id at once; follow it with job_result. If the engine does not know the model's architecture the load fails and the node remembers it for this image."""
-        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache, mtp)
+        Returns a job_id at once; follow it with job_result. If the engine does not know the model's architecture the load fails and the node remembers it for this image.
+        `cache_ram` is the prompt cache in RAM in MiB (`--cache-ram`; 0 = off, the default `adhoc_cache_ram_mb`)."""
+        out = self._adhoc_prepare(file, image, gpus, context, cpu_moe, cache, mtp, cache_ram)
         preset, plan = out.pop("_preset"), out.pop("_plan")
         if out["errors"]:
             raise ActionFailed("; ".join(out["errors"]))
@@ -1253,7 +1258,7 @@ class NodeService:
                 if not s.free:
                     plans.append(self.launcher.plan(s.preset, s.gpu, s.context))
                     continue
-                out = self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp, models, local)
+                out = self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp, s.cache_ram, models, local)
                 if out["errors"]:
                     raise ActionFailed(f"step {n} ({s.file}): " + "; ".join(out["errors"]))
                 preset = out["_preset"]
@@ -1325,7 +1330,7 @@ class NodeService:
 
     @action(Level.PRESET)
     def profile_save(self, id: str, steps: list[dict], description: str = "") -> dict:
-        """Create a profile, or replace one with the same id: `steps` is a list of {preset, gpu, context?} (a preset of the node) or of {file, image, gpu, context?, cache?, cpu_moe?, mtp?} (a model chosen as `model_load_start` does; `gpu` may be several cards, "1,2"). It is checked like the files read at start
+        """Create a profile, or replace one with the same id: `steps` is a list of {preset, gpu, context?} (a preset of the node) or of {file, image, gpu, context?, cache?, cpu_moe?, mtp?, cache_ram?} (a model chosen as `model_load_start` does; `gpu` may be several cards, "1,2"). It is checked like the files read at start
         (known presets, GPUs, images, ports, no shared GPU) and written as `<id>.yaml` in the profiles folder; a replaced file is MOVED into `_to_delete` there,
         never deleted. A profile whose models are running is refused: stop it first."""
         try:
@@ -1338,7 +1343,7 @@ class NodeService:
         for n, s in enumerate(profile.steps, 1):
             if s.free and not problems:                    # the model, the engine and the memory of a free step, as model_load_preview checks them
                 try:
-                    problems += [f"step {n} ({s.file}): {e}" for e in self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp, models, local)["errors"]]
+                    problems += [f"step {n} ({s.file}): {e}" for e in self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp, s.cache_ram, models, local)["errors"]]
                 except (BadArguments, ActionFailed, PermissionDenied) as e:
                     problems.append(f"step {n} ({s.file}): {e}")
         if problems:
