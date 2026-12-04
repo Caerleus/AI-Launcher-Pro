@@ -649,10 +649,13 @@ function showControl(info, status, presets, profiles) {
   if (list.some(p => (p.gpus || []).includes("cpu"))) slots.append(ctlSlot("cpu", "CPU", "no GPU memory used", on("cpu"), allows("cpu"), may));
   if (!slots.children.length) slots.append(el("div", "none", "No GPU is configured on this node."));
   kids.push(slots);
+  const profs = el("div", "ctl");                                                    // the profiles are boxed like the cards above: same gaps, same border
   (profiles && !profiles.__error ? profiles : []).forEach(p => {
     const slot = el("div", "slot"), head = el("div", "head");
-    head.append(el("strong", "", "Profile " + p.id), el("span", "meta", p.description || ""), el("span", "tag" + (p.loaded ? " ok" : ""), p.loaded ? "loaded" : "not loaded"));
-    slot.append(head, el("div", "steps", (p.steps || []).map(s => (s.preset || s.file.split("/").pop()) + " on " + (s.gpu === "both" ? "all cards" : s.gpu === "cpu" ? "the CPU" : "GPU " + s.gpu.replace(/,/g, " + "))).join("  ·  ")));
+    head.append(el("strong", "", "Profile " + p.id), el("span", "tag" + (p.loaded ? " ok" : ""), p.loaded ? "loaded" : "not loaded"));
+    slot.append(head);
+    if (p.description) slot.append(el("div", "meta", p.description));
+    slot.append(el("div", "steps", (p.steps || []).map(s => (s.preset || s.file.split("/").pop()) + " on " + (s.gpu === "both" ? "all cards" : s.gpu === "cpu" ? "the CPU" : "GPU " + s.gpu.replace(/,/g, " + "))).join("  ·  ")));
     if (may) {
       const acts = el("div", "acts"), load = el("button", "primary", "Load profile"), stop = el("button", "", "Stop profile");
       load.disabled = stop.disabled = CTL.working;
@@ -664,8 +667,9 @@ function showControl(info, status, presets, profiles) {
       gone.addEventListener("click", () => profRemove(p));
       acts.append(load, stop, edit, gone); slot.append(acts);
     }
-    kids.push(slot);
+    profs.append(slot);
   });
+  kids.push(profs);
   PROF.presets = list; PROF.cards = cards;
   if (may) { const add = el("button", "", "New profile"); add.disabled = CTL.working; add.addEventListener("click", () => profOpen(null)); const row = el("div", "acts"); row.append(add); kids.push(row); }
   fill(box, ...kids);
