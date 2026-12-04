@@ -86,6 +86,10 @@ health_interval_seconds: 2
 # is "warn" from pcie_warn_per_hour correctable errors in the last hour (a few isolated ones are normal) and "crit" at any non-fatal or fatal error.
 # pcie_warn_per_hour: 20
 # pcie_file: pcie_errors.jsonl
+# Fans: the node never sets a fan; it reads the state file of the fan daemon (fans/ainode-fans, installed with install.sh --with-fans) and warns when the
+# daemon has stopped (state older than fans_state_max_age_s), a fan told to run does not turn, or a sensor cannot be read. No daemon = nothing shown, no warning.
+# fans_state_file: /run/ainode-fans/state.json   # empty = do not read it
+# fans_state_max_age_s: 60
 # Start model servers with --metrics so the page can show tokens per second, queue and context-memory use (read at the next model load).
 # model_metrics: false
 

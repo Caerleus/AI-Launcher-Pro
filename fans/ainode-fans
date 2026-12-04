@@ -1,0 +1,471 @@
+#!/usr/bin/python3 -I
+# Managed by AI-Launcher-Pro install.sh
+"""ainode-fans: the fan daemon of AI-Launcher-Pro. It runs as root, on its own, and the node only READS what it writes.
+
+It is installed by `install.sh --with-fans` as /usr/local/sbin/ainode-fans (root:root, mode 0755) and reads /etc/ainode-fans.toml (root:root, 0644).
+The node's user can write neither, so the node (or anything running as that user) cannot make root write to a file of its choice.
+
+Rules this script keeps, because it runs as root:
+  * The shebang is `#!/usr/bin/python3 -I` (isolated mode: no PYTHON* variable, no user site-packages, nothing from the current directory).
+    Standard library only, nothing imported from the checkout or the virtual environment.
+  * It never takes a path from the configuration. A fan is an output of a hardware-monitor chip (`chip` + `pwm` number) and a sensor is an input
+    of a chip (`chip` + `temp` number, a GPU also by its PCI address): the script finds them under /sys/class/hwmon by looking, never by number
+    (the hwmonN numbers change with the boot and with the cables), and writes only `pwmN` and `pwmN_enable` there.
+  * It fails safe: a sensor it cannot read, or a temperature at `critical_temp_c`, sends the fan to `sensor_lost_duty_pct` / 100 %; when it
+    stops (a signal, an error) it puts every output back as it found it. A fan that is told to run and stays at 0 rpm is reported, not hidden.
+
+Commands:
+  ainode-fans run   [--config FILE] [--dry-run] [--once]   control the fans; writes the state file the node reads
+  ainode-fans check [--config FILE]                        read the configuration and show what each name finds on this machine; writes nothing
+  ainode-fans probe [--seconds N] [--max-temp C]           the 100 % test: one output at a time, shows which ones have a fan and how fast it turns
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import sys
+import time
+import tomllib
+from collections import deque
+
+VERSION = "1"
+DEFAULT_CONFIG = "/etc/ainode-fans.toml"
+SYS_ROOT = "/sys"
+MANUAL = 1                                   # pwmN_enable: 1 = the program sets the duty (hwmon ABI)
+PCI_ADDRESS = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+SETTINGS = {                                  # name -> (default, minimum, maximum); every number of the control loop is here or in the configuration, none in the loop
+    "interval_s": (5, 1, 600),
+    "average_window_s": (20, 1, 600),
+    "step_up_pct": (15, 1, 100),
+    "step_down_pct": (8, 1, 100),
+    "sensor_lost_duty_pct": (100, 0, 100),
+    "critical_temp_c": (95, 50, 130),
+    "stall_after_s": (30, 5, 3600),
+    "stall_min_duty_pct": (30, 1, 100),
+    "log_interval_s": (300, 10, 86400),
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def write(path, value):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(str(value))
+
+
+# ── configuration ────────────────────────────────────────────────────────────────────────────────
+
+def _number(value, name, low, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ConfigError(f"{name} must be a number between {low} and {high}")
+    return value
+
+
+def parse_config(raw):
+    """The parsed TOML -> a checked configuration, or ConfigError saying what is wrong (never a guess)."""
+    settings = {}
+    given = raw.get("settings", {})
+    if not isinstance(given, dict):
+        raise ConfigError("[settings] must be a table")
+    for name in given:
+        if name not in SETTINGS and name not in ("state_file",):
+            raise ConfigError(f"unknown setting '{name}' in [settings]")
+    for name, (default, low, high) in SETTINGS.items():
+        settings[name] = _number(given.get(name, default), f"settings.{name}", low, high)
+    state_file = given.get("state_file", "/run/ainode-fans/state.json")
+    if not isinstance(state_file, str) or not state_file.startswith("/run/"):
+        raise ConfigError("settings.state_file must be a path under /run/ (the node reads it there)")
+    settings["state_file"] = state_file
+    sensors = raw.get("sensors", {})
+    if not isinstance(sensors, dict) or not sensors:
+        raise ConfigError("at least one [sensors.<name>] is needed")
+    checked_sensors = {}
+    for sid, s in sensors.items():
+        if not isinstance(s, dict) or not isinstance(s.get("chip"), str) or not s["chip"]:
+            raise ConfigError(f"sensors.{sid}: chip is needed (the name of the hwmon chip, for example amdgpu or k10temp)")
+        if isinstance(s.get("temp"), bool) or not isinstance(s.get("temp"), int) or not 1 <= s["temp"] <= 32:
+            raise ConfigError(f"sensors.{sid}: temp must be the number N of the file tempN_input (1 to 32)")
+        pci = s.get("pci")
+        if pci is not None and (not isinstance(pci, str) or not PCI_ADDRESS.match(pci)):
+            raise ConfigError(f"sensors.{sid}: pci must look like 0000:43:00.0")
+        checked_sensors[sid] = {"chip": s["chip"], "temp": s["temp"], "pci": pci}
+    fans = raw.get("fans", [])
+    if not isinstance(fans, list) or not fans:
+        raise ConfigError("at least one [[fans]] is needed")
+    checked, names = [], set()
+    for i, f in enumerate(fans, 1):
+        where = f"fans[{i}]"
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not f["name"].strip():
+            raise ConfigError(f"{where}: name is needed")
+        if f["name"] in names:
+            raise ConfigError(f"{where}: the name '{f['name']}' is used twice")
+        names.add(f["name"])
+        out = f.get("output")
+        if not isinstance(out, dict) or not isinstance(out.get("chip"), str) or isinstance(out.get("pwm"), bool) or not isinstance(out.get("pwm"), int) \
+                or not 1 <= out["pwm"] <= 16:
+            raise ConfigError(f"{f['name']}: output must be {{ chip = \"nct6779\", pwm = 1 }} (the chip name and the number N of pwmN)")
+        pci = out.get("pci")
+        if pci is not None and (not isinstance(pci, str) or not PCI_ADDRESS.match(pci)):
+            raise ConfigError(f"{f['name']}: output.pci must look like 0000:43:00.0")
+        rpm = out.get("rpm", out["pwm"])
+        if isinstance(rpm, bool) or not isinstance(rpm, int) or not 1 <= rpm <= 16:
+            raise ConfigError(f"{f['name']}: output.rpm must be the number N of fanN_input (default: the same number as pwm)")
+        refs = f.get("sensors")
+        if not isinstance(refs, list) or not refs or not all(isinstance(r, str) and r in checked_sensors for r in refs):
+            raise ConfigError(f"{f['name']}: sensors must list names defined in [sensors.<name>]")
+        curve = f.get("curve")
+        if not isinstance(curve, list) or len(curve) < 2 or not all(isinstance(p, list) and len(p) == 2 for p in curve):
+            raise ConfigError(f"{f['name']}: curve must be a list of at least two [temperature, duty] pairs")
+        for t, d in curve:
+            _number(t, f"{f['name']}: curve temperature", -20, 150)
+            _number(d, f"{f['name']}: curve duty", 0, 100)
+        if any(a[0] >= b[0] for a, b in zip(curve, curve[1:])):
+            raise ConfigError(f"{f['name']}: the curve temperatures must go up")
+        low = _number(f.get("duty_min", 0), f"{f['name']}: duty_min", 0, 100)
+        high = _number(f.get("duty_max", 100), f"{f['name']}: duty_max", 0, 100)
+        if low > high:
+            raise ConfigError(f"{f['name']}: duty_min is above duty_max")
+        checked.append({"name": f["name"], "chip": out["chip"], "pci": pci, "pwm": out["pwm"], "rpm": rpm, "sensors": refs,
+                        "curve": [[float(t), float(d)] for t, d in curve], "duty_min": low, "duty_max": high})
+    return {"settings": settings, "sensors": checked_sensors, "fans": checked}
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as f:
+            return parse_config(tomllib.load(f))
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e.strerror or e}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path} is not valid TOML: {e}") from None
+
+
+# ── finding the hardware ─────────────────────────────────────────────────────────────────────────
+
+def hwmons(sys_root=SYS_ROOT):
+    """Every hardware monitor: [{path, name, pci}], by looking (the number in hwmonN is not an identity)."""
+    base = os.path.join(sys_root, "class/hwmon")
+    out = []
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for e in entries:
+        path = os.path.join(base, e)
+        try:
+            name = read(os.path.join(path, "name"))
+        except OSError:
+            continue
+        pci = os.path.basename(os.path.realpath(os.path.join(path, "device")))
+        out.append({"path": path, "name": name, "pci": pci if PCI_ADDRESS.match(pci) else None})
+    return out
+
+
+def find_hwmon(chip, pci, sys_root=SYS_ROOT):
+    """The one hardware monitor named `chip` (and on that PCI address, when given). More than one, or none, is an error that says so."""
+    found = [h for h in hwmons(sys_root) if h["name"] == chip and (pci is None or h["pci"] == pci)]
+    if not found:
+        raise ConfigError(f"no hardware monitor named '{chip}'" + (f" on {pci}" if pci else ""))
+    if len(found) > 1:
+        raise ConfigError(f"{len(found)} hardware monitors are named '{chip}': add pci = \"...\" to tell them apart (" + ", ".join(h["pci"] or h["path"] for h in found) + ")")
+    return found[0]["path"]
+
+
+# ── the control ──────────────────────────────────────────────────────────────────────────────────
+
+def duty_for(temp, curve):
+    """The duty (%) the curve gives at `temp`: the first value below the first point, the last above the last, a straight line between two points."""
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    for (t1, d1), (t2, d2) in zip(curve, curve[1:]):
+        if temp <= t2:
+            return d1 + (d2 - d1) * (temp - t1) / (t2 - t1)
+    return curve[-1][1]
+
+
+def next_duty(target, previous, step_up, step_down):
+    """From the previous duty towards the target, by at most step_up (going up) or step_down (going down) per cycle."""
+    if previous is None:
+        return target
+    step = step_up if target > previous else step_down
+    return previous + max(-step, min(step, target - previous))
+
+
+def decide(fan, readings, previous, history, settings):
+    """One fan, one cycle -> (duty %, why, alert level or None). `readings` = sensor name -> temperature or None; `history` = the fan's deque of recent hottest readings."""
+    temps = [readings[s] for s in fan["sensors"]]
+    if any(t is None for t in temps):
+        return settings["sensor_lost_duty_pct"], "a sensor cannot be read", "warn"
+    hottest = max(temps)
+    if hottest >= settings["critical_temp_c"]:
+        return 100, f"{hottest:.0f} C is at the critical temperature", "crit"
+    history.append(hottest)
+    average = sum(history) / len(history)
+    target = min(max(duty_for(average, fan["curve"]), fan["duty_min"]), fan["duty_max"])
+    return next_duty(target, previous, settings["step_up_pct"], settings["step_down_pct"]), f"{hottest:.1f} C (average {average:.1f})", None
+
+
+class Fans:
+    def __init__(self, config, sys_root=SYS_ROOT, dry_run=False, clock=time.monotonic, wall=time.time):
+        self.config, self.sys_root, self.dry_run, self.clock, self.wall = config, sys_root, dry_run, clock, wall
+        s = config["settings"]
+        window = max(1, round(s["average_window_s"] / s["interval_s"]))
+        self.history = {f["name"]: deque(maxlen=window) for f in config["fans"]}
+        self.previous = {f["name"]: None for f in config["fans"]}
+        self.stalled_since = {}
+        self.original = {}                    # pwm file -> (enable, pwm) as found
+        self.last_log = None
+        self.last_alerts = None
+
+    def _sensor_path(self, sensor):
+        return os.path.join(find_hwmon(sensor["chip"], sensor["pci"], self.sys_root), f"temp{sensor['temp']}_input")
+
+    def _read_temp(self, sensor):
+        try:
+            return int(read(self._sensor_path(sensor))) / 1000
+        except (OSError, ValueError, ConfigError):
+            return None
+
+    def _output(self, fan):
+        return find_hwmon(fan["chip"], fan["pci"], self.sys_root)
+
+    def take_over(self):
+        """Manual mode on every configured output, remembering what each was before."""
+        for fan in self.config["fans"]:
+            base = self._output(fan)
+            pwm = os.path.join(base, f"pwm{fan['pwm']}")
+            if pwm not in self.original:
+                try:
+                    self.original[pwm] = (read(pwm + "_enable"), read(pwm))
+                except OSError:
+                    self.original[pwm] = (None, None)
+            if not self.dry_run:
+                write(pwm + "_enable", MANUAL)
+
+    def give_back(self):
+        """Every output back as it was found (the mode first, then the duty it had)."""
+        for pwm, (enable, duty) in self.original.items():
+            if self.dry_run or enable is None:
+                continue
+            try:
+                if duty is not None:                  # the duty first, while the output is still manual, then the mode it had
+                    write(pwm, duty)
+                write(pwm + "_enable", enable)
+            except OSError as e:
+                print(f"could not give back {pwm}: {e}", file=sys.stderr, flush=True)
+
+    def cycle(self):
+        """One pass: read the sensors, set every fan, return the state the node reads."""
+        s = self.config["settings"]
+        readings = {sid: self._read_temp(sensor) for sid, sensor in self.config["sensors"].items()}
+        now, fans_state, alerts = self.clock(), [], []
+        for fan in self.config["fans"]:
+            name = fan["name"]
+            duty, why, level = decide(fan, readings, self.previous[name], self.history[name], s)
+            self.previous[name] = duty
+            base = self._output(fan)
+            if not self.dry_run:
+                write(os.path.join(base, f"pwm{fan['pwm']}"), round(duty * 255 / 100))
+            rpm = None
+            try:
+                rpm = int(read(os.path.join(base, f"fan{fan['rpm']}_input")))
+            except (OSError, ValueError):
+                pass
+            stalled = False
+            if rpm == 0 and duty >= s["stall_min_duty_pct"]:
+                since = self.stalled_since.setdefault(name, now)
+                stalled = now - since >= s["stall_after_s"]
+            else:
+                self.stalled_since.pop(name, None)
+            if stalled:
+                alerts.append({"level": "crit", "fan": name, "message": f"{name}: told to run at {duty:.0f} % but it has been at 0 rpm for {now - self.stalled_since[name]:.0f} s"})
+            if level:
+                alerts.append({"level": level, "fan": name, "message": f"{name}: {why}"})
+            fans_state.append({"name": name, "duty_pct": round(duty, 1), "rpm": rpm, "stalled": stalled, "why": why,
+                               "sensors": fan["sensors"]})
+        return {"version": VERSION, "time": self.wall(), "pid": os.getpid(), "interval_s": s["interval_s"], "dry_run": self.dry_run,
+                "sensors": {sid: {"temp_c": t} for sid, t in readings.items()}, "fans": fans_state, "alerts": alerts}
+
+    def publish(self, state):
+        path = self.config["settings"]["state_file"]
+        if self.dry_run:
+            return
+        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+
+    def log(self, state):
+        """The journal gets a line when the alerts change and every log_interval_s, not one per cycle."""
+        now = self.clock()
+        alerts = [a["message"] for a in state["alerts"]]
+        if alerts != self.last_alerts or self.last_log is None or now - self.last_log >= self.config["settings"]["log_interval_s"]:
+            self.last_log, self.last_alerts = now, alerts
+            temps = ", ".join(f"{k} {v['temp_c']:.0f} C" if v["temp_c"] is not None else f"{k} ?" for k, v in state["sensors"].items())
+            duties = ", ".join(f"{f['name']} {f['duty_pct']:.0f} % ({f['rpm']} rpm)" for f in state["fans"])
+            print(f"{temps} | {duties}" + (" | ALERT: " + "; ".join(alerts) if alerts else ""), flush=True)
+
+
+# ── commands ─────────────────────────────────────────────────────────────────────────────────────
+
+def cmd_run(a):
+    try:
+        config = load_config(a.config)
+        fans = Fans(config, a.sys_root, a.dry_run)
+        fans.take_over()
+    except (ConfigError, OSError) as e:
+        print(f"ainode-fans: {e}", file=sys.stderr)
+        return 1
+    stop = []
+
+    def on_signal(*_):
+        stop.append(1)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    interval = config["settings"]["interval_s"]
+    print(f"ainode-fans {VERSION}: {len(config['fans'])} fan(s), every {interval} s" + (" (dry run: nothing is written)" if a.dry_run else ""), flush=True)
+    code = 0
+    try:
+        while not stop:
+            try:
+                state = fans.cycle()
+                fans.publish(state)
+                fans.log(state)
+            except (OSError, ConfigError) as e:           # a chip gone or a file unreadable: say so and send every fan to the safe duty, then try again
+                print(f"ainode-fans: {e}", file=sys.stderr, flush=True)
+                fans.previous = {k: config["settings"]["sensor_lost_duty_pct"] for k in fans.previous}
+            if a.once:
+                break
+            deadline = time.monotonic() + interval
+            while not stop and time.monotonic() < deadline:
+                time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    finally:
+        fans.give_back()
+        print("ainode-fans: every output is back as it was found", flush=True)
+    return code
+
+
+def cmd_check(a):
+    try:
+        config = load_config(a.config)
+    except ConfigError as e:
+        print(f"ainode-fans: {e}", file=sys.stderr)
+        return 1
+    bad = 0
+    for sid, sensor in config["sensors"].items():
+        try:
+            path = os.path.join(find_hwmon(sensor["chip"], sensor["pci"], a.sys_root), f"temp{sensor['temp']}_input")
+            print(f"sensor {sid}: {path} = {int(read(path)) / 1000:.1f} C")
+        except (ConfigError, OSError, ValueError) as e:
+            bad += 1
+            print(f"sensor {sid}: NOT FOUND ({e})")
+    for fan in config["fans"]:
+        try:
+            base = find_hwmon(fan["chip"], fan["pci"], a.sys_root)
+            ok = os.path.exists(os.path.join(base, f"pwm{fan['pwm']}")) and os.path.exists(os.path.join(base, f"pwm{fan['pwm']}_enable"))
+            rpm = os.path.join(base, f"fan{fan['rpm']}_input")
+            print(f"fan {fan['name']}: {base}/pwm{fan['pwm']}" + ("" if ok else " NOT FOUND") + (f", {read(rpm)} rpm" if os.path.exists(rpm) else ", no rpm reading"))
+            bad += 0 if ok else 1
+        except (ConfigError, OSError) as e:
+            bad += 1
+            print(f"fan {fan['name']}: NOT FOUND ({e})")
+    print("the configuration matches this machine" if not bad else f"{bad} thing(s) of the configuration are not on this machine")
+    return 0 if not bad else 1
+
+
+def cmd_probe(a):
+    """The 100 % test, one output at a time. It shows what answers; it does not choose names or sensors for you."""
+    if os.geteuid() != 0 and a.sys_root == SYS_ROOT:
+        print("ainode-fans probe needs root (sudo ainode-fans probe)", file=sys.stderr)
+        return 1
+    outputs = []
+    for h in hwmons(a.sys_root):
+        for entry in sorted(os.listdir(h["path"])):
+            m = re.fullmatch(r"pwm(\d+)", entry)
+            if m and os.path.exists(os.path.join(h["path"], entry + "_enable")):
+                outputs.append((h, int(m.group(1))))
+    temps = []
+    for h in hwmons(a.sys_root):
+        for entry in os.listdir(h["path"]):
+            if re.fullmatch(r"temp\d+_input", entry):
+                temps.append(os.path.join(h["path"], entry))
+
+    def hottest():
+        values = []
+        for t in temps:
+            try:
+                values.append(int(read(t)) / 1000)
+            except (OSError, ValueError):
+                pass
+        return max(values) if values else 0.0
+
+    print(f"{len(outputs)} fan output(s) found; each one goes to 100 % for {a.seconds} s, one at a time. Stops if anything reaches {a.max_temp} C.")
+    rows = []
+    for h, n in outputs:
+        pwm = os.path.join(h["path"], f"pwm{n}")
+        try:
+            before = (read(pwm + "_enable"), read(pwm))
+        except OSError:
+            continue
+        if hottest() >= a.max_temp:
+            print(f"stopped: {hottest():.0f} C is at the limit")
+            break
+        try:
+            write(pwm + "_enable", MANUAL)
+            write(pwm, 255)
+            time.sleep(a.seconds)
+            rpm_file = os.path.join(h["path"], f"fan{n}_input")
+            rpm = int(read(rpm_file)) if os.path.exists(rpm_file) else None
+        except (OSError, ValueError) as e:
+            rpm = None
+            print(f"{h['name']} pwm{n}: {e}")
+        finally:
+            try:
+                write(pwm, before[1])
+                write(pwm + "_enable", before[0])
+            except OSError as e:
+                print(f"COULD NOT RESTORE {pwm}: {e}", file=sys.stderr)
+        rows.append((h, n, rpm))
+        print(f"{h['name']:<10} {h['pci'] or '':<13} pwm{n}: " + (f"{rpm} rpm at 100 %" if rpm is not None else "no rpm reading"))
+    print("\nA configuration starts from these (name each fan, choose its sensors and curve; see ainode-fans.toml.example):\n")
+    for h, n, rpm in rows:
+        if rpm:
+            pci = f", pci = \"{h['pci']}\"" if h["pci"] else ""
+            print(f"[[fans]]\nname = \"{h['name']} pwm{n}\"\noutput = {{ chip = \"{h['name']}\", pwm = {n}{pci} }}\nsensors = []\ncurve = [[40, 30], [60, 60], [80, 100]]\n")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ainode-fans", description="the fan daemon of AI-Launcher-Pro")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, fn, helptext in (("run", cmd_run, "control the fans"), ("check", cmd_check, "show what the configuration finds on this machine"),
+                               ("probe", cmd_probe, "the 100 percent test, one output at a time")):
+        s = sub.add_parser(name, help=helptext)
+        s.set_defaults(fn=fn)
+        s.add_argument("--sys-root", default=SYS_ROOT, help=argparse.SUPPRESS)
+        if name != "probe":
+            s.add_argument("--config", default=DEFAULT_CONFIG)
+        if name == "run":
+            s.add_argument("--dry-run", action="store_true", help="read and decide, write nothing")
+            s.add_argument("--once", action="store_true", help="one cycle, then stop")
+        if name == "probe":
+            s.add_argument("--seconds", type=int, default=8)
+            s.add_argument("--max-temp", type=int, default=70, help="stop the test when any sensor reaches this temperature")
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

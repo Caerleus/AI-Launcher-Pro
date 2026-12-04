@@ -128,7 +128,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -398,6 +398,8 @@ class NodeConfig:
     engine_caps_file: Path = Path("engine_caps.json")   # what the node found inside each image (version, backend, GPU families); rebuilt by scanning
     engine_scan_unlisted: bool = False           # true lets the node look inside any image on this machine, not only the ones a preset or recipe_images lists
     pcie_file: Path | None = None                # where the hourly PCIe error samples are kept so a restart finds them again (pcie_errors.jsonl); None = memory only
+    fans_state_file: Path | None = Path("/run/ainode-fans/state.json")   # the file the fan daemon (fans/ainode-fans) writes and the node reads; empty = do not read it
+    fans_state_max_age_s: int = 60               # a daemon state older than this means the daemon has stopped (node_status warns)
     base_dir: Path = Path(".")                   # the folder of config.yaml (where service.log lives on Windows)
 
     def spec_for(self, card: str) -> GpuSpec:
@@ -629,6 +631,14 @@ def load_config(path: str | Path) -> NodeConfig:
         pcie_name = None
     elif not isinstance(pcie_name, str):
         raise ConfigError("pcie_file must be a file name (default pcie_errors.jsonl), or empty to keep the samples in memory only")
+    fans_name = raw.get("fans_state_file", "/run/ainode-fans/state.json")
+    if fans_name in (None, "", False):
+        fans_name = None
+    elif not isinstance(fans_name, str) or not fans_name.startswith("/run/"):
+        raise ConfigError("fans_state_file must be an absolute path under /run/ (default /run/ainode-fans/state.json), or empty to not read the fan daemon")
+    fans_age = raw.get("fans_state_max_age_s", 60)
+    if isinstance(fans_age, bool) or not isinstance(fans_age, int) or not 10 <= fans_age <= 86400:
+        raise ConfigError("fans_state_max_age_s must be a whole number of seconds between 10 and 86400 (default 60)")
     net_interval = raw.get("network_check_interval_seconds", 900)
     if isinstance(net_interval, bool) or not isinstance(net_interval, int) or not (net_interval == 0 or 60 <= net_interval <= 86400):
         raise ConfigError("network_check_interval_seconds must be 0 (no checks) or a whole number of seconds between 60 and 86400 (default 900)")
@@ -855,6 +865,8 @@ def load_config(path: str | Path) -> NodeConfig:
         history_file=(base / history_name).resolve() if history_name else None,
         pcie_warn_per_hour=pcie_warn,
         pcie_file=(base / pcie_name).resolve() if pcie_name else None,
+        fans_state_file=Path(fans_name) if fans_name else None,
+        fans_state_max_age_s=fans_age,
         adhoc_port_start=adhoc_port,
         adhoc_context=adhoc_context,
         adhoc_cache_type=adhoc_cache,

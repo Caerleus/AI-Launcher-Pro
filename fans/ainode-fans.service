@@ -1,0 +1,22 @@
+# Managed by AI-Launcher-Pro install.sh
+[Unit]
+Description=AI-Launcher-Pro fan daemon
+Documentation=https://github.com/Caerleus/AI-Launcher-Pro/blob/main/fans/README.md
+ConditionPathExists=/etc/ainode-fans.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ainode-fans run --config /etc/ainode-fans.toml
+Restart=on-failure
+RestartSec=5
+# A stop (systemctl stop, shutdown) gives every output back as it was found; this is the time it has to do it.
+TimeoutStopSec=15
+RuntimeDirectory=ainode-fans
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=no
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

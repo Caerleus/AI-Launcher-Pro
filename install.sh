@@ -5,7 +5,7 @@
 #   ./install.sh --dry-run             print every action, change nothing (no root needed)
 #   sudo ./install.sh --uninstall      remove what the installer put outside the checkout (service, sudoers file) and the venv
 #
-# Options: --yes  --name NAME  --bind IPV4  --port PORT  --no-token  --with-docker  --with-recipes  --with-restart-rule  --with-smart-rule  --user NAME  --root DIR  --help
+# Options: --yes  --name NAME  --bind IPV4  --port PORT  --no-token  --with-docker  --with-recipes  --with-restart-rule  --with-smart-rule  --with-fans  --user NAME  --root DIR  --help
 #
 # What it does, in order: checks (Python >= 3.11 with venv, Docker, the user, the address and the port); creates a venv in the checkout and
 # runs `pip install -e .`; writes config.yaml (private IPv4 address, mode: read_only, network: private); makes the token (ainode token --write)
@@ -18,6 +18,9 @@
 # assistant with shell access (ainode shell --enable) can update the node and restart it without any general sudo. Off by default; a first install in a terminal asks after shell access.
 # --with-smart-rule adds /etc/sudoers.d/ainode-smart: one line per whole disk that lets the node's user run exactly `smartctl -H /dev/<disk>` without a password, so node_storage can
 # give the SMART verdict. Needs smartctl (package smartmontools) already installed; no wildcard, no other smartctl option. Off by default.
+# --with-fans installs the fan daemon from fans/: /usr/local/sbin/ainode-fans (root:root, 0755), the unit ainode-fans.service and, only when it does not exist yet, /etc/ainode-fans.toml
+# (an example: edit it, it is never rewritten). It does NOT enable or start the daemon: first `sudo ainode-fans probe` (each fan output at 100 %, one at a time) and `ainode-fans check`.
+# The node only reads the daemon's state (node_fans). Off by default.
 # It never installs Docker, drivers or packages by itself (the recipes do that, later, when the node asks and a person approved) and it never runs the node as root: the service runs as
 # the user who called sudo (or --user). It never prints the token.
 
@@ -33,6 +36,7 @@ WITH_DOCKER=0
 WITH_RECIPES=0
 WITH_RESTART_RULE=0
 WITH_SMART_RULE=0
+WITH_FANS=0
 NAME=""
 NAME_GIVEN=0                # 1 when --name was passed: then nobody is asked at the end
 CONFIG_NEW=0                # 1 when this run wrote config.yaml (a first install)
@@ -49,6 +53,7 @@ DOCKER="${AINODE_DOCKER:-docker}"
 PY="${AINODE_PYTHON:-python3}"
 HEALTH_TRIES="${AINODE_HEALTH_TRIES:-20}"
 HELPER_DIR="${AINODE_HELPER_DIR:-/usr/local/sbin}"
+FANS_CONF="${AINODE_FANS_CONF:-/etc/ainode-fans.toml}"
 ROOT_UID="${AINODE_ROOT_UID:-0}"
 CHECK_TOP="${AINODE_CHECK_TOP:-/}"      # how far up the safety check of the helper walks (tests; the real default is the root directory)
 UNIT_NAME="ainode.service"
@@ -100,6 +105,7 @@ while [ $# -gt 0 ]; do
     --with-recipes) WITH_RECIPES=1 ;;
     --with-restart-rule) WITH_RESTART_RULE=1 ;;
     --with-smart-rule) WITH_SMART_RULE=1 ;;
+    --with-fans) WITH_FANS=1 ;;
     --name) need_value "$1" $#; NAME="$2"; NAME_GIVEN=1; shift ;;
     --bind) need_value "$1" $#; BIND="$2"; shift ;;
     --port) need_value "$1" $#; PORT="$2"; shift ;;
@@ -121,6 +127,9 @@ RESTART_FILE="$SUDOERS_DIR/ainode-restart"
 SMART_FILE="$SUDOERS_DIR/ainode-smart"
 HELPER_FILE="$HELPER_DIR/ainode-recipe"
 HELPER_SRC="$ROOT/helper/ainode-recipe"
+FANS_BIN="$HELPER_DIR/ainode-fans"
+FANS_UNIT="$SYSTEMD_DIR/ainode-fans.service"
+FANS_SRC="$ROOT/fans"
 
 # ── small helpers ─────────────────────────────────────────────────────────────────────────────────
 is_private_ipv4() {
@@ -237,6 +246,19 @@ if [ "$UNINSTALL" = 1 ]; then
   else
     skip "no root helper $HELPER_FILE installed by this script"
   fi
+  if has_marker "$FANS_UNIT"; then
+    do_step "stop and disable ainode-fans.service (the daemon gives every fan back to the board first)" systemctl disable --now ainode-fans.service || true
+    do_step "remove $FANS_UNIT" rm -f "$FANS_UNIT"
+    if [ "$DRY" = 0 ]; then systemctl daemon-reload; fi
+  else
+    skip "no $FANS_UNIT installed by this script"
+  fi
+  if has_marker "$FANS_BIN"; then
+    do_step "remove the fan daemon $FANS_BIN" rm -f "$FANS_BIN"
+  else
+    skip "no fan daemon $FANS_BIN installed by this script"
+  fi
+  [ ! -e "$FANS_CONF" ] || note "$FANS_CONF is yours and stays (remove it by hand if you do not want it)"
   added="$(state_get docker_group_added)"
   if [ -n "$added" ]; then
     do_step "remove '$added' from the docker group (the installer had added them)" gpasswd -d "$added" docker
@@ -539,6 +561,47 @@ $SVC_USER ALL=(root) NOPASSWD: $bin -H /dev/$d"; done
 }
 if [ "$WITH_SMART_RULE" = 1 ] || has_marker "$SMART_FILE"; then write_smart_rule; fi
 
+# ── 5b2. the fan daemon (only with --with-fans, or when an earlier run installed it) ──────────────
+# Root runs it, so every file it runs from belongs to root and sits where only root can write; the node's user can write the checkout, so nothing runs from there.
+install_root_file() {   # install_root_file SRC DEST MODE LABEL -> a root:root copy of SRC at DEST, refusing a foreign file and an unsafe directory
+  local src="$1" dest="$2" mode="$3" label="$4" dir tmp_file
+  dir="$(dirname "$dest")"
+  [ -f "$src" ] || die "$label: the source $src is missing from the checkout"
+  grep -q "$MARKER" "$src" || die "$src does not carry the marker line of this installer: not installing it"
+  if [ -f "$dest" ] && cmp -s "$src" "$dest" && [ "$(stat -c %a "$dest")" = "$mode" ] && path_is_safe_for_root "$dest"; then
+    skip "$label $dest is already in place"
+  elif [ "$DRY" = 1 ]; then
+    plan "copy ${src#"$ROOT"/} to $dest (root:root, mode 0$mode) and check that it and every directory above it belong to root and are not writable by others"
+  else
+    [ ! -e "$dest" ] || has_marker "$dest" || die "$dest exists and was not written by this script: not touching it"
+    mkdir -p "$dir"
+    path_is_safe_for_root "$dir" || die "$dir (or a directory above it) is not owned by root or is writable by others: $label would not be safe there"
+    tmp_file="$(mktemp "$dir/.ainode-fans.XXXXXX")"
+    cat "$src" >"$tmp_file"
+    chmod "0$mode" "$tmp_file"
+    chown root:root "$tmp_file"
+    mv -f "$tmp_file" "$dest"
+    if ! path_is_safe_for_root "$dest" || [ "$(stat -c %a "$dest")" != "$mode" ]; then
+      die "$dest is not root-owned with mode 0$mode after copying: remove it and look at the permissions of $dir"
+    fi
+    did "install $label $dest (root:root, mode 0$mode)"
+  fi
+}
+
+install_fans() {
+  install_root_file "$FANS_SRC/ainode-fans" "$FANS_BIN" 755 "the fan daemon"
+  install_root_file "$FANS_SRC/ainode-fans.service" "$FANS_UNIT" 644 "the fan unit"
+  if [ -e "$FANS_CONF" ]; then
+    skip "$FANS_CONF already exists: it is yours, not rewritten"
+  else
+    install_root_file "$FANS_SRC/ainode-fans.toml.example" "$FANS_CONF" 644 "the fan configuration (an example)"
+  fi
+  if [ "$DRY" = 0 ] && [ -d "$SYSTEMD_RUNTIME" ]; then systemctl daemon-reload; fi
+  note "the fan daemon is installed but NOT started: run 'sudo ainode-fans probe' (each fan output at 100 %), edit $FANS_CONF, check it with 'sudo ainode-fans check', then 'sudo systemctl enable --now ainode-fans'"
+}
+FANS_ON=0
+if [ "$WITH_FANS" = 1 ] || has_marker "$FANS_BIN"; then FANS_ON=1; install_fans; fi
+
 # ── 5c. does sudo itself accept the rule? ─────────────────────────────────────────────────────────
 # Found on NODE_A (Ubuntu 26.04): the file was exactly right and install.sh said "already in place", yet node_shutdown failed with "interactive authentication
 # is required". That is the wording of sudo-rs, the Rust sudo newer Ubuntu releases ship, which can read a rule differently. Ask sudo; it runs nothing.
@@ -713,5 +776,8 @@ as_user "$VENV/bin/ainode" identity --config "$CONFIG" 2>/dev/null | sed 's/^/  
 printf '  Claude Desktop:  python scripts/build_mcpb.py, then install dist/ai-node.mcpb and set the MCP URL above (see clients/claude-desktop/README.md)\n'
 if [ "$HELPER_ON" = 1 ]; then
   printf '  root helper:     %s (recipes stay OFF: set recipes_enabled: true in %s, which needs a token; the recipes only run when a person approves a plan)\n' "$HELPER_FILE" "$CONFIG"
+fi
+if [ "$FANS_ON" = 1 ]; then
+  printf '  fan daemon:      %s installed, NOT started (probe the fans, edit %s, then systemctl enable --now ainode-fans; the node page shows a Fans card once it runs)\n' "$FANS_BIN" "$FANS_CONF"
 fi
 printf '  next steps:      add presets to %s/presets and the GPU device files to %s, then: %s/bin/ainode doctor --config %s\n' "$ROOT" "$CONFIG" "$VENV" "$CONFIG"
