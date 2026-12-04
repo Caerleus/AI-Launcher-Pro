@@ -7,14 +7,14 @@ description: How an external agent controls an AI node (a machine running AI-Lau
 
 A **node** is a machine running AI-Launcher-Pro. It starts and stops local models (llama.cpp containers) from **presets**, and reports hardware, GPU memory and sensors. You control it through the same set of actions from three doors: MCP tools, REST routes and the node's web page. The same permission check and the same audit log apply to all of them.
 
-> This guide covers the first implementation (status, presets, load/stop, shutdown). Sections are added as the node grows (recipes, more engines).
+> This guide covers every action of the node: status and hardware, presets and profiles, loading any model with the engine and cards you choose, recipes, speed tests, power, the shell. `tests/test_skill.py` fails when an action is missing from it.
 
 ## Connecting
 - **MCP**: streamable HTTP at `http://<node address>:<port>/mcp`. Tool names are exactly the action names below.
 - **REST**: `GET /api/<action>?arg=value` for read actions, `POST /api/<action>` with a JSON body for preset-level actions. Replies are `{"result": ...}` or `{"error": "..."}`.
 - **Token**: if the node has one, send `Authorization: Bearer <token>` on everything except `/health` and `/ui`. Never print or store the token in your answers. The Claude Desktop extension takes the token in an optional sensitive field and passes it to `mcp-remote` as a header argument (it works there; the environment-variable form did not); in anything else you set up keep the token out of URLs and logs and prefer an environment variable where the client supports it.
 - `GET /health` needs no token and only answers `{"status": "alive"}`, plus `"node": "<name>"` on a private network (an exposed node, `network: any`, does not give its name): use it for "is the node up?".
-- Claude Desktop (Linux) reaches a node through an extension, see [clients/claude-desktop/README.md](../../../clients/claude-desktop/README.md) (it includes a snippet that lists the tools the node really offers).
+- Claude Desktop (Linux) reaches a node through an extension or, in the versions that no longer have extensions, through an `mcpServers` entry that starts `mcp-remote`; see [clients/claude-desktop/README.md](../../../clients/claude-desktop/README.md) (it includes a snippet that lists the tools the node really offers). The app keeps a server's tool list in memory: after the node gains tools, quit the app completely and start it again.
 - The request must use the node's own address in the `Host` header (a hostname or another address is refused with 421).
 - By default the node listens on one private IPv4 address only (`network: private`); its owner can list extra networks as private (`trusted_networks`, for example Tailscale's `100.64.0.0/10`), so a node may legitimately answer on such an address. A node that its owner opened with `network: any` always requires a token, and may serve HTTPS: then every URL here starts with `https://` (`node_info` shows `network` and `tls`). Which names you may use as the Host is the owner's choice (`allowed_hosts`); if you get 421, use the address or name you were given.
 

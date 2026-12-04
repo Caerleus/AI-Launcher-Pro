@@ -38,7 +38,7 @@ First implementation (milestone M2): the node can load and stop model presets on
 through MCP, REST and a minimal web page. Parity with the existing NODE_B scripts is checked by tests ([docs/parity.md](docs/parity.md)).
 Feature-first, with a minimal safety floor: private IPv4 only by default, no shell, audit log, optional token (mandatory if you choose `network: any`).
 For agents that must drive a node, read the guide in [docs/skills/use-ai-node/SKILL.md](docs/skills/use-ai-node/SKILL.md).
-To use a node from Claude Desktop (Linux), install the extension described in [clients/claude-desktop/README.md](clients/claude-desktop/README.md); `python scripts/build_mcpb.py` builds it.
+To use a node from Claude Desktop (Linux), install the extension, or add an `mcpServers` entry where the app has no extensions, as described in [clients/claude-desktop/README.md](clients/claude-desktop/README.md); `python scripts/build_mcpb.py` builds the extension.
 See [docs/architecture.md](docs/architecture.md) for the design, the permission levels and what is deliberately postponed.
 
 ---

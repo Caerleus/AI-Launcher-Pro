@@ -1,7 +1,10 @@
 # Claude Desktop (Linux) client for an AI node
 
-Claude Desktop only loads MCP servers that come as **extensions**: an `mcpServers` entry in `claude_desktop_config.json` is ignored.
-This folder holds a small extension that points the app at a node's MCP address. It starts `npx -y mcp-remote <node url> --allow-http`,
+Claude Desktop loads MCP servers in one of two ways, depending on its version:
+- **Extensions** (older versions; an `mcpServers` entry was ignored there): this folder holds the extension, see "Build and install".
+- **`mcpServers` in `claude_desktop_config.json`** (versions with plugins instead of extensions, where there is no extensions page): see "Without extensions" below.
+
+The extension is a small package that points the app at a node's MCP address. It starts `npx -y mcp-remote <node url> --allow-http`,
 a bridge between the app (stdio) and the node (MCP over HTTP). Node.js 20 or newer must be installed on the machine that runs the app.
 
 - `manifest.json`: the extension (two settings: `node_url`, and the optional `node_token`). The node must stay on a private IPv4 address, so `--allow-http` is used.
@@ -13,6 +16,16 @@ python scripts/build_mcpb.py          # -> dist/ai-node.mcpb (git ignores dist/)
 ```
 In Claude Desktop: **Settings > Extensions > Install extension**, pick `dist/ai-node.mcpb`. The app warns that the extension is unsigned.
 Then set the node address (for example `http://172.16.2.20:8700/mcp`) and, if the node has a token, the token (see "A node with a token").
+
+## Without extensions: an `mcpServers` entry
+In a version of the app that has no extensions page, add the node to `~/.config/Claude/claude_desktop_config.json` (keep a copy of the file first), then quit the app completely and start it again:
+```json
+{"mcpServers": {"ai-node-<name>": {
+  "command": "npx",
+  "args": ["-y", "mcp-remote", "http://<node address>:8700/mcp", "--allow-http", "--header", "Authorization:${AUTH_HEADER}"],
+  "env": {"AUTH_HEADER": "Bearer <the content of the node's token.txt>"}}}}
+```
+Leave out `--header` and `env` for a node without a token. Unlike the extension, the token is read from an environment variable here, so it is not on the command line of `mcp-remote`; it is stored in clear in this file, so keep it readable by your user only (`chmod 600`). This form worked on Claude Desktop 18 (Linux) against a node with a token (the node answered and its tools appeared); no test in the repository runs it.
 
 ## Gotchas learned on the first real install (NODE_B, Linux)
 These two come from the owner's install on the real app; they were not reproduced when this file was written.
@@ -92,7 +105,7 @@ What is checked by the test suite (`tests/test_build_mcpb.py`), with the real `m
 - Whether the app writes an extension's environment, arguments or settings into its own log files.
 After the first start with a token, look for it in the app's logs before trusting the setup: `grep -rl "<the token>" ~/.config/Claude/logs` must print nothing. If it prints a file, remove the extension and its saved setting and do not use it.
 
-Findings behind this design (`mcp-remote` 0.15.2, Node 22): with no header, `mcp-remote` falls back to OAuth discovery and exits without a tool; with the token in the `--header` argument it works but the token is visible in `ps`; the form with `AUTH_HEADER` in the environment kept the token out of the arguments but did not work in Claude Desktop (401), so it was dropped.
+Findings behind this design (`mcp-remote` 0.15.2, Node 22): with no header, `mcp-remote` falls back to OAuth discovery and exits without a tool; with the token in the `--header` argument it works but the token is visible in `ps`; the form with `AUTH_HEADER` in the environment kept the token out of the arguments but did not work from the extension in Claude Desktop (401), so the extension does not use it; the same form worked from an `mcpServers` entry (see "Without extensions").
 
 ## A node with a self-signed certificate (HTTPS)
 If the node serves HTTPS (`tls_cert` / `tls_key` in its config) with a certificate that no public authority signed, `mcp-remote` (Node.js) does not trust it.
