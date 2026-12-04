@@ -396,3 +396,12 @@ def test_a_fitted_load_reports_the_context_the_engine_really_took(make_service, 
     svc.dispatch("preset_stop", {"preset": fit["result"]["preset"]}, "test")
     fixed = wait(svc, svc.dispatch("model_load_start", {"file": f, "image": "img906", "gpus": "1", "context": 16384}, "test")["job_id"])
     assert fixed["result"]["context"] == 16384 and "context_fit" not in fixed["result"]            # a number asked for is the number
+
+
+def test_a_profile_step_with_a_fitted_context_reports_the_real_one(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path)
+    svc._http_get = lambda host, port, path: (200, '[{"id": 0, "n_ctx": 78080, "is_processing": false}]') if path == "/slots" else (200, "{}")
+    f = model(tmp_path)
+    svc.dispatch("profile_save", {"id": "fit", "steps": [{"file": f, "image": "img906", "gpu": "1", "context": 0}]}, "test")
+    res = wait(svc, svc.dispatch("profile_load_start", {"profile": "fit"}, "test")["job_id"])
+    assert res["result"]["steps"][0]["context"] == 78080                                            # not the most the plan allowed

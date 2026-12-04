@@ -1221,6 +1221,7 @@ class NodeService:
         p = self._profile(profile)
         added: list[str] = []                                          # presets the node builds for the free steps; taken back if the profile cannot start
         learn: dict[int, tuple] = {}                                   # step number -> what a load of a free step teaches
+        fitted: set[int] = set()                                       # free steps whose context the engine chose: the result says the real one
         try:
             plans = []
             for n, s in enumerate(p.steps, 1):
@@ -1236,6 +1237,8 @@ class NodeService:
                 self.presets[preset.id] = preset                       # so the next free step gets another port
                 plans.append(out["_plan"])
                 size = next((m["size_bytes"] for m in self.model_search()["models"] if m["path"] == s.file), 0)
+                if out["context_fit"]:
+                    fitted.add(n)
                 learn[n] = (s.image, engines_mod.local_images(self.executor).get(s.image, ""), out["architecture"], f"{preset.file}:{size}")
             self.launcher.check_images(plans)           # every step's image, before the first step starts
         except (BadRequest, BadArguments, ActionFailed, LaunchError) as e:
@@ -1272,6 +1275,12 @@ class NodeService:
                 raise JobFailed(str(e)) from None
             for image, image_id, arch, key in learn.values():
                 self._learn(image, image_id, arch, key, None)
+            for n in fitted:
+                step = steps[n - 1]
+                slots = self._http_get(self._probe_host(), step["port"], "/slots")
+                info = inference.parse_slots(slots[1]) if slots and slots[0] == 200 else None
+                if info and info["context"]:
+                    step["context"] = info["context"]
             return {"profile": profile, "ready": True, "steps": steps}
 
         job = self.jobs.start("profile_load_start", work,
