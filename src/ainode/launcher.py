@@ -325,9 +325,12 @@ class Launcher:
         progress("freeing the requested GPUs")
         freed = []
         for c in self.containers(running_only=True):
-            if c.name == plan.container or not set(c.gpus) & set(plan.cards):
+            if c.name == plan.container:
                 continue
-            if plan.cards == ("cpu",) and not plan.cpu_exclusive:
+            holds_port = c.port is not None and c.port == plan.host_port     # on another card, but the new model could not bind the port
+            if not set(c.gpus) & set(plan.cards) and not holds_port:
+                continue
+            if plan.cards == ("cpu",) and not plan.cpu_exclusive and not holds_port:
                 continue                                          # this preset shares the cpu with the others
             self.executor.run(["docker", "rm", "-f", c.name])
             freed.append(c.name)

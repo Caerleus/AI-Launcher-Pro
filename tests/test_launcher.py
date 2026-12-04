@@ -95,6 +95,14 @@ def test_load_frees_only_the_requested_gpus_then_starts_and_waits(make_service):
     assert any(c[:2] == ("docker", "run") for c in ex.calls)
 
 
+def test_load_also_frees_a_container_on_another_card_that_holds_the_port(make_service):
+    ex = executor_with({"ainode-other": "/dev/dri/card2 /dev/dri/renderD129 /dev/kfd "})
+    svc, launcher = svc_and_launcher(make_service, ex)
+    launcher.presets["other"] = launcher.presets["example-model"]               # another preset with the same port, on the other card
+    result = launcher.load(launcher.plan("example-model", "0"))
+    assert result["ready"] is True and result["stopped"] == ["ainode-other"]
+
+
 def test_load_both_frees_everything(make_service):
     ex = executor_with({"ainode-a": "/dev/dri/renderD128 ", "ainode-b": "/dev/dri/renderD129 "})
     svc, launcher = svc_and_launcher(make_service, ex)
