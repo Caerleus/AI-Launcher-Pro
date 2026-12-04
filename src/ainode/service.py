@@ -757,6 +757,11 @@ class NodeService:
             if not self._adhoc_image_allowed(image):
                 continue
             caps = self.caps.get(image, local[image])
+            if caps and caps.get("scan") != engines_mod.SCAN_LEVEL:         # looked into by an older scan (no MTP answer): once, now, so the list can say it
+                found, _ = engines_mod.scan(self.executor, image, self.launcher.engine_of(image)[0] or ENGINE_BINARY)
+                if found:
+                    self.caps.set(image, local[image], self.launcher.engine_of(image)[0] or ENGINE_BINARY, found)
+                    caps = self.caps.get(image, local[image])
             row = {"image": image, "scanned": bool(caps), "backend": caps and caps["backend"], "targets": caps and caps["targets"], "mtp": caps and caps.get("mtp"), "usable": None, "why": None, "also": []}
             if caps and picked:
                 wanted = {"nvidia": "cuda"}.get(backend, backend)

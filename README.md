@@ -114,7 +114,7 @@ ainode token --write config.yaml           # writes token_sha256 into the config
 ainode token --check config.yaml           # does token.txt match the hash in the config?
 ainode doctor --config config.yaml         # also catches duplicated keys and a token file that does not match
 ```
-A profile (`profiles/*.yaml`) is a named set of (preset, GPU) steps loaded together; start from `examples/profiles/example-profile.yaml`
+A profile (`profiles/*.yaml`) is a named set of steps loaded together; a step is a preset on a GPU, or a model file with an engine image, any cards (`"1,2"`), context, KV cache and MTP chosen as in "Load any model"; start from `examples/profiles/example-profile.yaml`
 (`cp examples/profiles/example-profile.yaml profiles/` once the preset it names exists in `presets/`).
 Actions: `profile_list`, `profile_load_start` (a job, follow it with `job_result`), `profile_stop`, `profile_save` (create or replace one, checked like the files read at start) and `profile_trash` (the file is moved into `profiles/_to_delete`, never deleted; both refused while its models run). The page can do the same when `ui_control` is on.
 

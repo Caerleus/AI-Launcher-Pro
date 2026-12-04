@@ -5,6 +5,7 @@ size within the preset's limits, nothing else.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -180,9 +181,14 @@ class Preset(BaseModel):
 
 
 def adhoc_id(file: str) -> str:
-    """The id of the preset the node builds for a model file (its name or its path) chosen from the page or a profile (`adhoc-<model name>`)."""
-    stem = re.sub(r"[^a-z0-9]+", "-", file.rsplit("/", 1)[-1].lower().removesuffix(".gguf")).strip("-")[:22].strip("-") or "model"
-    return f"adhoc-{stem}"
+    """The id of the preset the node builds for a model file (its name or its path) chosen from the page or a profile: `adhoc-<model name>`.
+    A name cut to fit gets a short hash of the whole name, so two quantisations of one model ('...-IQ2_XS' and '...-IQ3_S') never share a container or a port."""
+    name = file.rsplit("/", 1)[-1]
+    stem = re.sub(r"[^a-z0-9]+", "-", name.lower().removesuffix(".gguf")).strip("-")
+    short = stem[:22].strip("-")
+    if len(stem) > 22:
+        short = f"{short[:16].strip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
+    return f"adhoc-{short or 'model'}"
 
 
 def load_presets(directory: Path) -> dict[str, Preset]:

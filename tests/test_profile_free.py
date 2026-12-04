@@ -112,8 +112,10 @@ def test_a_profile_with_a_step_the_node_refuses_starts_nothing(make_service, mac
 
 def test_the_adhoc_id_never_ends_in_a_dash_after_cutting_the_name():
     from ainode.presets import adhoc_id
-    assert adhoc_id("/mnt/models/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf") == "adhoc-swift-1-5-qwen3-8-27b"
+    a, b = adhoc_id("/mnt/models/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"), adhoc_id("Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf")
+    assert a != b and a.startswith("adhoc-swift-1-5-qwen3") and not a.endswith("-") and len(a) <= 32          # two quantisations of one model do not collide
     assert adhoc_id("x.gguf") == "adhoc-x" and adhoc_id("---.gguf") == "adhoc-model"
+    assert adhoc_id("/a/Big-Q4_K_M.gguf") == adhoc_id("Big-Q4_K_M.gguf") == "adhoc-big-q4-k-m"          # a path and a name give the same id
 
 
 # ── the engine's own help says whether it can read an MTP head ─────────────────────────
@@ -144,3 +146,10 @@ def test_an_engine_looked_at_by_an_older_scan_is_looked_at_again(make_service, m
     svc.caps.set("img906", "abc123def456", "/app/llama-server", {"version": "v", "backend": "rocm", "targets": ["gfx906"]})        # no "scan" level: an old answer
     r = svc.dispatch("model_load_preview", {"file": mtp_model(tmp_path), "image": "img906", "gpus": "1"}, "t")
     assert any("no MTP support" in e for e in r["errors"]) and svc.caps.get("img906", "abc123def456")["scan"] == 2
+
+
+def test_the_engine_list_looks_again_at_an_older_scan_so_it_can_say_mtp(make_service, machine, tmp_path):
+    svc, _ = svc_for(make_service, machine, tmp_path, scans={"img906": NO_MTP, "img1030": WITH_MTP})
+    svc.caps.set("img1030", "abc123def456", "/app/llama-server", {"version": "v", "backend": "rocm", "targets": ["gfx1030"]})     # an old answer: no MTP, no scan level
+    row = next(i for i in svc.dispatch("model_load_options", {"gpus": "0"}, "t")["images"] if i["image"] == "img1030")
+    assert row["mtp"] is True
