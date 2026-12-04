@@ -885,11 +885,12 @@ function profStep(step) {
   const o = PROF.opts && !PROF.opts.__error ? PROF.opts : { images: [], models: [], cards: [] };
   const image = el("select"), model = el("select"), fctx = el("select"), cache = el("select"), moe = document.createElement("input"), mtp = document.createElement("input"), cardsBox = el("div", "acts chcards");
   const pick = (sel, items, keep) => { const opts = items.map(([v, t]) => new Option(t, v)); if (keep && !items.some(i => i[0] === keep)) opts.push(new Option(keep.split("/").pop(), keep)); sel.replaceChildren(...opts); if (keep) sel.value = keep; };
-  pick(image, o.images.map(i => [i.image, i.image + (i.mtp ? " · MTP" : "")]), step && step.image);
-  pick(model, o.models.filter(m => m.header_ok).map(m => [m.path, m.file + " · " + [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ")]), step && step.file);
+  if (free) { pick(image, [], step.image); pick(model, [], step.file); }          // what was saved stays selected until the lists for its cards arrive
   const fillCtx = () => { const m = o.models.find(x => x.path === model.value), keep = fctx.value; pick(fctx, ctxItems(m && m.context_length)); fctx.value = [...fctx.options].some(x => x.value === keep) ? keep : "0"; };
   fillCtx(); if (step && step.context !== undefined && free) { if (![...fctx.options].some(x => x.value === String(step.context))) fctx.append(new Option(String(step.context), String(step.context))); fctx.value = String(step.context); }
-  model.addEventListener("change", fillCtx);
+  let mtpTouched = free, seq = 0;
+  const autoMtp = () => { if (!mtpTouched) { const m = o.models.find(x => x.path === model.value); mtp.checked = !!(m && m.mtp_layers); } };
+  model.addEventListener("change", () => { fillCtx(); autoMtp(); });
   pick(cache, CACHES); cache.value = (step && step.cache) || (PROF.opts && PROF.opts.defaults ? PROF.opts.defaults.cache : "q8_0");
   moe.type = mtp.type = "checkbox"; moe.checked = !!(step && step.cpu_moe); mtp.checked = !!(step && step.mtp);
   const have = ((free && step.gpu) || "").split(",");
@@ -897,9 +898,26 @@ function profStep(step) {
   const cpu = document.createElement("input"), cpuL = el("label", "", "CPU"); cpu.type = "checkbox"; cpu.value = "cpu"; cpu.checked = have.includes("cpu"); cpuL.prepend(cpu); cardsBox.append(cpuL);
   const grp = el("div", "chgroup"); grp.setAttribute("role", "group"); grp.setAttribute("aria-label", "Cards to run the model on"); grp.append(el("span", "", "Cards"), cardsBox);
   const moeL = el("label", "chpick", " Experts in RAM (-cmoe)"), mtpL = el("label", "chpick", " MTP head (--spec-type draft-mtp)"); moeL.prepend(moe); mtpL.prepend(mtp);
+  const cardsNow = () => { const on = [...cardsBox.querySelectorAll("input:checked")].map(i => i.value); return on.includes("cpu") ? "cpu" : on.sort((a, b) => a - b).join(","); };
+  const reload = async () => {                                                     // the engines and models that can run on the cards ticked, as in Load any model
+    const g = cardsNow(), mine = ++seq;
+    if (!g) { chSet(image, [], "Pick a card first"); chSet(model, [], "Pick a card first"); return fillCtx(); }
+    const r = await safe("model_load_options", { gpus: g });
+    if (mine !== seq) return;
+    if (r.__error) { chSet(image, [], "Could not read: " + r.__error); chSet(model, [], "Could not read: " + r.__error); return fillCtx(); }
+    const picked = g === "cpu" ? [] : g.split(","), vram = k => (r.cards.find(c => c.card === k) || {}).vram_bytes || 0, wantsMtp = !!(r.models.find(m => m.path === model.value) || {}).mtp_layers;
+    const images = r.images.filter(i => i.usable !== false).sort((a, b) => wantsMtp ? (b.mtp ? 1 : 0) - (a.mtp ? 1 : 0) : 0);   // a model with an MTP head: the engines that can use it first
+    chSet(image, images.map(i => [i.image, i.image + (i.scanned ? " · " + [i.backend, (i.targets || []).join(" "), i.mtp ? "MTP" : ""].filter(Boolean).join(" ") : " · not looked into yet")]), "No engine here can run on these cards");
+    const img = r.images.find(i => i.image === image.value), reach = picked.concat(img ? img.also : []).reduce((n, k) => n + vram(k), 0);
+    chSet(model, r.models.filter(m => m.header_ok && (!reach || m.size_bytes <= reach * 0.98)).map(m => [m.path, m.file + " · " + [m.architecture, m.quant, m.size_gb + " GB"].filter(Boolean).join(" · ")]), "No model fits these cards");
+    fillCtx(); autoMtp();
+  };
+  cardsBox.addEventListener("change", ev => { if (ev.target.value === "cpu" && ev.target.checked) cardsBox.querySelectorAll("input").forEach(i => { if (i !== ev.target) i.checked = false; }); else if (ev.target.checked) cpu.checked = false; reload(); });
+  image.addEventListener("change", reload);
+  mtp.addEventListener("change", () => { mtpTouched = true; });
   const byFile = [grp, lab("Engine ", image, "grow"), lab("Model ", model, "grow chmodel"), lab("Context ", fctx), lab("Cache (K / V) ", cache), moeL, mtpL];
   const show = () => { byPreset.forEach(n => n.hidden = kind.value !== "preset"); byFile.forEach(n => n.hidden = kind.value !== "file"); };
-  kind.addEventListener("change", show); show();
+  kind.addEventListener("change", () => { show(); if (kind.value === "file") reload(); }); show(); if (free) reload();
   del.type = "button"; del.addEventListener("click", () => row.remove());
   row.dataset.step = "1"; row.append(lab("Step is ", kind), ...byPreset, ...byFile, del);
   row._read = () => {
