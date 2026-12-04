@@ -105,6 +105,7 @@ class NodeService:
         self.headers = modelsearch.HeaderCache(config.model_headers_file)      # what each .gguf header says, read once per file
         self._sys = Path(sys_root or "/sys")
         self.caps = engines_mod.CapsStore(config.engine_caps_file)      # what the node found inside each image (version, backend, GPU families)
+        self._scan_failed: dict[tuple[str, str], tuple[float, str]] = {}   # (image, image id) -> when a look inside it last failed, and why
         self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
         self._last_counters: dict[str, dict] = {}
         self.prefs = netcheck.Prefs(config.prefs_file, {"network_lan": config.network_check_lan, "network_internet": config.network_check_internet})
@@ -626,16 +627,18 @@ class NodeService:
             return ["--ctx-size", "0"]
         return ["--ctx-size", "0", "-ngl", "auto", "--fit-ctx", str(self.config.adhoc_fit_min_context), "--fit-target", str(self.config.adhoc_fit_margin_mb)]
 
-    def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None, mtp: bool = False) -> dict:
+    def _adhoc_prepare(self, file: str, image: str, gpus: str, context: int | None, cpu_moe: bool, cache: str | None, mtp: bool = False,
+                       models: list[dict] | None = None, local: dict[str, str] | None = None) -> dict:
         """Everything model_load_preview shows and model_load_start checks: the model (one model_search found), the engine image, the cards, what the image can run on them,
-        and the exact `docker run`. `errors` stop a load, `warnings` do not. Nothing runs and nothing is written, except that an image never looked into is looked into once."""
+        and the exact `docker run`. `errors` stop a load, `warnings` do not. Nothing runs and nothing is written, except that an image never looked into is looked into once.
+        `models` (what model_search lists) and `local` (the images on the machine) are looked up here unless the caller, a profile with several steps, gives them."""
         if self._win:
             raise ActionFailed("loading models is not available on Windows yet")
         if not isinstance(file, str) or not isinstance(image, str) or not isinstance(gpus, str):
             raise BadArguments("file, image and gpus must be text")
         errors: list[str] = []
         warnings: list[str] = []
-        row = next((m for m in self.model_search()["models"] if m["path"] == file), None)
+        row = next((m for m in (models if models is not None else self.model_search()["models"]) if m["path"] == file), None)
         if row is None:
             raise BadArguments("file must be the path of a model that model_search lists (it looks only in the preset folders and model_folders)")
         if row["kind"] == "mmproj":
@@ -644,7 +647,7 @@ class NodeService:
             errors.append(f"the file is not a readable GGUF: {row['header_why']}")
         if not models_mod.MODEL_FILE.fullmatch(row["file"]):
             raise BadArguments("the file name must be plain letters, digits and . _ + ( ) - without spaces")
-        local = engines_mod.local_images(self.executor)
+        local = local if local is not None else engines_mod.local_images(self.executor)
         if image not in local:
             raise ActionFailed(f"image '{image}' is not on this machine (docker pull or build it first); images here: {', '.join(sorted(local)) or 'none'}")
         if not self._adhoc_image_allowed(image):
@@ -657,7 +660,15 @@ class NodeService:
         engine, _ = self.launcher.engine_of(image)
         caps = self.caps.get(image, local[image])
         if caps is None or caps.get("scan") != engines_mod.SCAN_LEVEL:     # never looked into, or by an older scan that did not check MTP: once, now
-            old, (caps, why) = caps, engines_mod.scan(self.executor, image, engine or ENGINE_BINARY)
+            old, failed = caps, self._scan_failed.get((image, local[image]))
+            if failed and time.monotonic() - failed[0] < self.config.engine_rescan_retry_seconds:
+                caps, why = None, failed[1]                                # it failed a moment ago: do not run the image again for every preview
+            else:
+                caps, why = engines_mod.scan(self.executor, image, engine or ENGINE_BINARY)
+                if caps:
+                    self._scan_failed.pop((image, local[image]), None)
+                else:
+                    self._scan_failed[(image, local[image])] = (time.monotonic(), why)
             if caps:
                 self.caps.set(image, local[image], engine or ENGINE_BINARY, caps)
             elif old is not None:
@@ -936,17 +947,29 @@ class NodeService:
 
     @action(Level.READ)
     def profile_list(self) -> list[dict]:
-        """The profiles (sets of presets loaded together): steps, and `loaded: true` when every step's container is running on its GPU."""
+        """The profiles (sets of presets loaded together): steps, and `loaded: true` when every step's container is running on its GPU. `problems` lists what would stop a load now and was fine
+        when the profile was saved: the model file of a free step that moved or the engine image that is no longer on this machine (a profile is checked in full only when it is saved and loaded)."""
         running = {c.name: c for c in self.launcher.containers(running_only=True)}
+        local = None
         out = []
         for p in self.profiles.values():
+            problems = []
+            for n, s in enumerate(p.steps, 1):
+                if not s.free:
+                    continue
+                if not Path(s.file).is_file():
+                    problems.append(f"step {n}: the model file {s.file} is not there any more")
+                if not self._win:
+                    local = engines_mod.local_images(self.executor) if local is None else local
+                    if s.image not in local:
+                        problems.append(f"step {n}: the image {s.image} is not on this machine")
             loaded = bool(p.steps)
             for step in p.steps:
                 c = running.get(self.launcher.name_of(step.preset_id))
                 cards = set(cards_for(step.gpu, list(self.config.gpus)))
                 if c is None or set(c.gpus) != cards:
                     loaded = False
-            out.append({"id": p.id, "description": p.description, "loaded": loaded,
+            out.append({"id": p.id, "description": p.description, "loaded": loaded, **({"problems": problems} if problems else {}),
                         "steps": [s.model_dump(exclude_none=True, exclude_defaults=True) | {"gpu": s.gpu} for s in p.steps]})
         return out
 
@@ -1224,11 +1247,13 @@ class NodeService:
         fitted: set[int] = set()                                       # free steps whose context the engine chose: the result says the real one
         try:
             plans = []
+            models = self.model_search()["models"] if any(s.free for s in p.steps) else []      # looked up once for every free step
+            local = engines_mod.local_images(self.executor) if models else {}
             for n, s in enumerate(p.steps, 1):
                 if not s.free:
                     plans.append(self.launcher.plan(s.preset, s.gpu, s.context))
                     continue
-                out = self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp)
+                out = self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp, models, local)
                 if out["errors"]:
                     raise ActionFailed(f"step {n} ({s.file}): " + "; ".join(out["errors"]))
                 preset = out["_preset"]
@@ -1236,10 +1261,10 @@ class NodeService:
                     added.append(preset.id)
                 self.presets[preset.id] = preset                       # so the next free step gets another port
                 plans.append(out["_plan"])
-                size = next((m["size_bytes"] for m in self.model_search()["models"] if m["path"] == s.file), 0)
+                size = next((m["size_bytes"] for m in models if m["path"] == s.file), 0)
                 if out["context_fit"]:
                     fitted.add(n)
-                learn[n] = (s.image, engines_mod.local_images(self.executor).get(s.image, ""), out["architecture"], f"{preset.file}:{size}")
+                learn[n] = (s.image, local.get(s.image, ""), out["architecture"], f"{preset.file}:{size}")
             self.launcher.check_images(plans)           # every step's image, before the first step starts
         except (BadRequest, BadArguments, ActionFailed, LaunchError) as e:
             for pid in added:
@@ -1308,10 +1333,12 @@ class NodeService:
         except ValidationError as e:
             raise BadArguments("; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors())) from None
         problems = check_profile(profile, self.presets, sorted(self.config.gpus, key=int), self.config)
+        models = self.model_search()["models"] if any(s.free for s in profile.steps) and not problems else []
+        local = engines_mod.local_images(self.executor) if models else {}
         for n, s in enumerate(profile.steps, 1):
             if s.free and not problems:                    # the model, the engine and the memory of a free step, as model_load_preview checks them
                 try:
-                    problems += [f"step {n} ({s.file}): {e}" for e in self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp)["errors"]]
+                    problems += [f"step {n} ({s.file}): {e}" for e in self._adhoc_prepare(s.file, s.image, s.gpu, s.context, s.cpu_moe, s.cache, s.mtp, models, local)["errors"]]
                 except (BadArguments, ActionFailed, PermissionDenied) as e:
                     problems.append(f"step {n} ({s.file}): {e}")
         if problems:

@@ -405,3 +405,32 @@ def test_a_profile_step_with_a_fitted_context_reports_the_real_one(make_service,
     svc.dispatch("profile_save", {"id": "fit", "steps": [{"file": f, "image": "img906", "gpu": "1", "context": 0}]}, "test")
     res = wait(svc, svc.dispatch("profile_load_start", {"profile": "fit"}, "test")["job_id"])
     assert res["result"]["steps"][0]["context"] == 78080                                            # not the most the plan allowed
+
+
+def test_a_failed_look_inside_an_engine_is_not_repeated_for_every_preview(make_service, machine, tmp_path, monkeypatch):
+    from ainode import engines as engines_mod
+    looks = []
+    monkeypatch.setattr(engines_mod, "scan", lambda ex, image, engine: looks.append(image) or (None, "boom"))
+    svc, _ = svc_for(make_service, machine, tmp_path, engine_rescan_retry_seconds=600)
+    f = model(tmp_path)
+    for _ in range(3):
+        r = svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+        assert any("could not look inside" in w and "boom" in w for w in r["warnings"])             # said every time, run once
+    assert looks == ["img906"]
+    svc.config = svc.config.__class__(**{**svc.config.__dict__, "engine_rescan_retry_seconds": 0})  # 0 = look every time
+    svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")
+    assert looks == ["img906", "img906"]
+
+
+def test_a_profile_looks_up_the_models_and_the_images_once_for_all_its_free_steps(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path)
+    f1, f2 = model(tmp_path), model(tmp_path, "Other-Q4_K_M.gguf")
+    searches = []
+    real = svc.model_search
+    svc.model_search = lambda: searches.append(1) or real()
+    svc.dispatch("profile_save", {"id": "two", "steps": [{"file": f1, "image": "img1030", "gpu": "0"}, {"file": f2, "image": "img906", "gpu": "1"}]}, "test")
+    assert len(searches) == 1
+    searches.clear()
+    wait(svc, svc.dispatch("profile_load_start", {"profile": "two"}, "test")["job_id"])
+    assert len(searches) == 1
+    assert sum(1 for c in docker.calls if c[:2] == ("docker", "images")) <= 2                       # not one `docker images` per step

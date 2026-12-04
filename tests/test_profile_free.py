@@ -153,3 +153,15 @@ def test_the_engine_list_looks_again_at_an_older_scan_so_it_can_say_mtp(make_ser
     svc.caps.set("img1030", "abc123def456", "/app/llama-server", {"version": "v", "backend": "rocm", "targets": ["gfx1030"]})     # an old answer: no MTP, no scan level
     row = next(i for i in svc.dispatch("model_load_options", {"gpus": "0"}, "t")["images"] if i["image"] == "img1030")
     assert row["mtp"] is True
+
+
+def test_profile_list_says_when_a_free_step_has_lost_its_file_or_its_image(make_service, machine, tmp_path):
+    svc, docker = svc_for(make_service, machine, tmp_path)
+    f = model(tmp_path)
+    svc.dispatch("profile_save", {"id": "one", "steps": [free(f)]}, "test")
+    assert "problems" not in svc.dispatch("profile_list", {}, "test")[0]                            # nothing wrong: nothing said
+    import os
+    os.remove(f)                                                                                     # the model moved away
+    docker.images.discard("img906")                                                                  # and the engine image was removed
+    problems = svc.dispatch("profile_list", {}, "test")[0]["problems"]
+    assert any("model file" in p and "not there" in p for p in problems) and any("img906" in p and "not on this machine" in p for p in problems)
