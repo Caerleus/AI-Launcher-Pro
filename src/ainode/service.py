@@ -342,7 +342,7 @@ class NodeService:
     @action(Level.READ)
     def node_fans(self) -> dict:
         """The fan daemon's last state: every fan with its duty (%) and speed (rpm), the temperatures it follows, its alerts (a fan told to run that does not
-        turn, a sensor it cannot read, a critical temperature) and whether it is alive (`stale` when it stopped updating, after `fans_state_max_age_s`).
+        turn or turns far slower than expected, a sensor it cannot read, a critical temperature) and whether it is alive (`stale` when it stopped updating, after `fans_state_max_age_s`).
         `available: false` with a note when no daemon runs on this node (the default). Reads only: the node never sets a fan."""
         return self.fans.report()
 

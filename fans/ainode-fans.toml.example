@@ -16,6 +16,9 @@ sensor_lost_duty_pct = 100    # a sensor that cannot be read: the fans it drives
 critical_temp_c = 95          # any sensor of a fan at or above this: that fan goes to 100 %
 stall_after_s = 30            # a fan told to run at stall_min_duty_pct or more that stays at 0 rpm for this long is reported (node_fans, node_status)
 stall_min_duty_pct = 30
+slow_after_s = 60             # a fan with an expected_rpm (below) that turns under slow_below_pct of the speed it should have at its duty ...
+slow_min_duty_pct = 80        # ... judged only at this duty or more (the speed is not linear at the bottom) ...
+slow_below_pct = 75           # ... for this long is reported as slow (a warning)
 log_interval_s = 300          # the journal gets a line when an alert changes and at most this often otherwise
 # state_file = "/run/ainode-fans/state.json"   # where the node reads the state (it must be under /run/)
 
@@ -43,6 +46,7 @@ temp = 1
 # Fans: output = { chip, pwm = N } is the output pwmN of that chip (rpm = M if its speed is read from fanM_input and M is not N).
 # sensors = the fan follows the hottest of these; curve = [[temperature C, duty %], ...] with a straight line between two points,
 # the first duty below the first point and the last above the last; duty_min / duty_max limit the result.
+# expected_rpm (optional) = the steady speed `sudo ainode-fans probe` measured at 100 %: with it the daemon warns when the fan turns far slower than it should.
 # A fast fan can stop turning below some duty: set duty_min to the lowest value at which it still turns, or 0 on purpose to let it stop.
 [[fans]]
 name = "GPU 1 fan"

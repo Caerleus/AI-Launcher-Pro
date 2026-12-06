@@ -12,12 +12,14 @@ Rules this script keeps, because it runs as root:
     of a chip (`chip` + `temp` number, a GPU also by its PCI address): the script finds them under /sys/class/hwmon by looking, never by number
     (the hwmonN numbers change with the boot and with the cables), and writes only `pwmN` and `pwmN_enable` there.
   * It fails safe: a sensor it cannot read, or a temperature at `critical_temp_c`, sends the fan to `sensor_lost_duty_pct` / 100 %; when it
-    stops (a signal, an error) it puts every output back as it found it. A fan that is told to run and stays at 0 rpm is reported, not hidden.
+    stops (a signal, an error) it puts every output back as it found it. A fan that is told to run and stays at 0 rpm is reported, not hidden,
+    and so is one that turns far slower than its `expected_rpm` (a fan that is dying, blocked or on the wrong header).
 
 Commands:
   ainode-fans run   [--config FILE] [--dry-run] [--once]   control the fans; writes the state file the node reads
   ainode-fans check [--config FILE]                        read the configuration and show what each name finds on this machine; writes nothing
-  ainode-fans probe [--seconds N] [--max-temp C]           the 100 % test: one output at a time, shows which ones have a fan and how fast it turns
+  ainode-fans probe [--seconds N] [--max-temp C]           the 100 % test: one output at a time (N seconds at most, 15 at least); waits until the fan
+                                                           stops speeding up, then shows its steady speed (the value for `expected_rpm`)
 """
 import argparse
 import json
@@ -44,8 +46,15 @@ SETTINGS = {                                  # name -> (default, minimum, maxim
     "critical_temp_c": (95, 50, 130),
     "stall_after_s": (30, 5, 3600),
     "stall_min_duty_pct": (30, 1, 100),
+    "slow_after_s": (60, 10, 3600),               # a fan with an expected_rpm that turns below slow_below_pct of it, at slow_min_duty_pct or more, for this long
+    "slow_min_duty_pct": (80, 1, 100),
+    "slow_below_pct": (75, 10, 100),
     "log_interval_s": (300, 10, 86400),
 }
+PROBE_SECONDS = (20, 15, 600)                 # default, minimum, maximum of `probe --seconds`: a big fan needs more than 8 s to reach its top speed
+PROBE_STEADY_SAMPLES = 3                      # the speed is steady when this many readings in a row differ by less than PROBE_STEADY_PCT
+PROBE_STEADY_PCT = 2
+PROBE_NO_FAN_AFTER_S = 10                     # an output still at 0 rpm after this long has no fan on it: the probe moves on
 
 
 class ConfigError(Exception):
@@ -134,8 +143,11 @@ def parse_config(raw):
         high = _number(f.get("duty_max", 100), f"{f['name']}: duty_max", 0, 100)
         if low > high:
             raise ConfigError(f"{f['name']}: duty_min is above duty_max")
+        expected = f.get("expected_rpm")
+        if expected is not None:
+            _number(expected, f"{f['name']}: expected_rpm", 100, 100000)
         checked.append({"name": f["name"], "chip": out["chip"], "pci": pci, "pwm": out["pwm"], "rpm": rpm, "sensors": refs,
-                        "curve": [[float(t), float(d)] for t, d in curve], "duty_min": low, "duty_max": high})
+                        "curve": [[float(t), float(d)] for t, d in curve], "duty_min": low, "duty_max": high, "expected_rpm": expected})
     return {"settings": settings, "sensors": checked_sensors, "fans": checked}
 
 
@@ -222,6 +234,7 @@ class Fans:
         self.history = {f["name"]: deque(maxlen=window) for f in config["fans"]}
         self.previous = {f["name"]: None for f in config["fans"]}
         self.stalled_since = {}
+        self.slow_since = {}
         self.original = {}                    # pwm file -> (enable, pwm) as found
         self.last_log = None
         self.last_alerts = None
@@ -263,6 +276,20 @@ class Fans:
             except OSError as e:
                 print(f"could not give back {pwm}: {e}", file=sys.stderr, flush=True)
 
+    def _slow(self, fan, duty, rpm, now):
+        """(slow?, rpm expected at this duty). A fan with an expected_rpm is slow when, at slow_min_duty_pct or more, it stays below slow_below_pct of the
+        speed it should have (the speed at 100 % scaled by the duty) for slow_after_s. 0 rpm is the stall alert's business, not this one's."""
+        s, name = self.config["settings"], fan["name"]
+        if not fan["expected_rpm"] or not rpm or duty < s["slow_min_duty_pct"]:
+            self.slow_since.pop(name, None)
+            return False, None
+        expected_now = fan["expected_rpm"] * duty / 100
+        if rpm >= expected_now * s["slow_below_pct"] / 100:
+            self.slow_since.pop(name, None)
+            return False, expected_now
+        since = self.slow_since.setdefault(name, now)
+        return now - since >= s["slow_after_s"], expected_now
+
     def cycle(self):
         """One pass: read the sensors, set every fan, return the state the node reads."""
         s = self.config["settings"]
@@ -288,10 +315,14 @@ class Fans:
                 self.stalled_since.pop(name, None)
             if stalled:
                 alerts.append({"level": "crit", "fan": name, "message": f"{name}: told to run at {duty:.0f} % but it has been at 0 rpm for {now - self.stalled_since[name]:.0f} s"})
+            slow, expected_now = self._slow(fan, duty, rpm, now)
+            if slow:
+                alerts.append({"level": "warn", "fan": name, "message": f"{name}: {rpm} rpm at {duty:.0f} %, about {expected_now:.0f} expected "
+                                                                          f"(it measured {fan['expected_rpm']} at 100 %)"})
             if level:
                 alerts.append({"level": level, "fan": name, "message": f"{name}: {why}"})
-            fans_state.append({"name": name, "duty_pct": round(duty, 1), "rpm": rpm, "stalled": stalled, "why": why,
-                               "sensors": fan["sensors"]})
+            fans_state.append({"name": name, "duty_pct": round(duty, 1), "rpm": rpm, "stalled": stalled, "slow": slow, "expected_rpm": fan["expected_rpm"],
+                               "why": why, "sensors": fan["sensors"]})
         return {"version": VERSION, "time": self.wall(), "pid": os.getpid(), "interval_s": s["interval_s"], "dry_run": self.dry_run,
                 "sensors": {sid: {"temp_c": t} for sid, t in readings.items()}, "fans": fans_state, "alerts": alerts}
 
@@ -385,6 +416,24 @@ def cmd_check(a):
     return 0 if not bad else 1
 
 
+def measure_full_speed(rpm_file, seconds, hottest, max_temp):
+    """(last rpm, highest rpm seen, seconds it took, steady?) of an output already at 100 %: reads once a second, and stops when PROBE_STEADY_SAMPLES
+    readings in a row are within PROBE_STEADY_PCT of each other, or after `seconds` (steady? is then False). No speed reading: (None, None, seconds, False)."""
+    if not os.path.exists(rpm_file):
+        time.sleep(seconds)
+        return None, None, seconds, False
+    readings = []
+    for second in range(1, seconds + 1):
+        time.sleep(1)
+        readings.append(int(read(rpm_file)))
+        recent = readings[-PROBE_STEADY_SAMPLES:]
+        if len(recent) == PROBE_STEADY_SAMPLES and max(recent) - min(recent) <= max(recent) * PROBE_STEADY_PCT / 100 and max(recent) > 0:
+            return recent[-1], max(readings), second, True
+        if hottest() >= max_temp or (second >= PROBE_NO_FAN_AFTER_S and max(readings) == 0):
+            break
+    return readings[-1], max(readings), len(readings), False
+
+
 def cmd_probe(a):
     """The 100 % test, one output at a time. It shows what answers; it does not choose names or sensors for you."""
     if os.geteuid() != 0 and a.sys_root == SYS_ROOT:
@@ -411,7 +460,8 @@ def cmd_probe(a):
                 pass
         return max(values) if values else 0.0
 
-    print(f"{len(outputs)} fan output(s) found; each one goes to 100 % for {a.seconds} s, one at a time. Stops if anything reaches {a.max_temp} C.")
+    print(f"{len(outputs)} fan output(s) found; each one goes to 100 % for up to {a.seconds} s (until its speed is steady), one at a time. "
+          f"Stops if anything reaches {a.max_temp} C.")
     rows = []
     for h, n in outputs:
         pwm = os.path.join(h["path"], f"pwm{n}")
@@ -425,11 +475,10 @@ def cmd_probe(a):
         try:
             write(pwm + "_enable", MANUAL)
             write(pwm, 255)
-            time.sleep(a.seconds)
             rpm_file = os.path.join(h["path"], f"fan{n}_input")
-            rpm = int(read(rpm_file)) if os.path.exists(rpm_file) else None
+            rpm, top, took, steady = measure_full_speed(rpm_file, a.seconds, hottest, a.max_temp)
         except (OSError, ValueError) as e:
-            rpm = None
+            rpm = top = took = steady = None
             print(f"{h['name']} pwm{n}: {e}")
         finally:
             try:
@@ -438,12 +487,13 @@ def cmd_probe(a):
             except OSError as e:
                 print(f"COULD NOT RESTORE {pwm}: {e}", file=sys.stderr)
         rows.append((h, n, rpm))
-        print(f"{h['name']:<10} {h['pci'] or '':<13} pwm{n}: " + (f"{rpm} rpm at 100 %" if rpm is not None else "no rpm reading"))
+        state = f"steady after {took} s" if steady else f"still changing after {took} s: raise --seconds before trusting it"
+        print(f"{h['name']:<10} {h['pci'] or '':<13} pwm{n}: " + (f"{rpm} rpm at 100 % ({state}; highest {top})" if rpm is not None else "no rpm reading"))
     print("\nA configuration starts from these (name each fan, choose its sensors and curve; see ainode-fans.toml.example):\n")
     for h, n, rpm in rows:
         if rpm:
             pci = f", pci = \"{h['pci']}\"" if h["pci"] else ""
-            print(f"[[fans]]\nname = \"{h['name']} pwm{n}\"\noutput = {{ chip = \"{h['name']}\", pwm = {n}{pci} }}\nsensors = []\ncurve = [[40, 30], [60, 60], [80, 100]]\n")
+            print(f"[[fans]]\nname = \"{h['name']} pwm{n}\"\noutput = {{ chip = \"{h['name']}\", pwm = {n}{pci} }}\nsensors = []\ncurve = [[40, 30], [60, 60], [80, 100]]\nexpected_rpm = {rpm}\n")
     return 0
 
 
@@ -461,9 +511,11 @@ def main(argv=None):
             s.add_argument("--dry-run", action="store_true", help="read and decide, write nothing")
             s.add_argument("--once", action="store_true", help="one cycle, then stop")
         if name == "probe":
-            s.add_argument("--seconds", type=int, default=8)
+            s.add_argument("--seconds", type=int, default=PROBE_SECONDS[0], help=f"at most this long per output, {PROBE_SECONDS[1]} to {PROBE_SECONDS[2]}")
             s.add_argument("--max-temp", type=int, default=70, help="stop the test when any sensor reaches this temperature")
     a = p.parse_args(argv)
+    if a.command == "probe" and not PROBE_SECONDS[1] <= a.seconds <= PROBE_SECONDS[2]:
+        p.error(f"--seconds must be between {PROBE_SECONDS[1]} and {PROBE_SECONDS[2]}: a fan needs time to reach its top speed")
     return a.fn(a)
 
 

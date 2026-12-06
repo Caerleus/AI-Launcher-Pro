@@ -266,18 +266,130 @@ def test_probe_runs_each_output_alone_at_full_speed_and_puts_it_back(tmp_path, c
     board = root / "class/hwmon/hwmon0"
     seen = []
     monkeypatch.setattr(fans.time, "sleep", lambda s: seen.append({p.name: p.read_text().strip() for p in board.glob("pwm[0-9]")}))
-    code = fans.main(["probe", "--seconds", "1", "--sys-root", str(root)])
+    code = fans.main(["probe", "--seconds", "15", "--sys-root", str(root)])
     out = capsys.readouterr().out
-    assert code == 0 and "nct6779" in out and "1880 rpm at 100 %" in out
+    assert code == 0 and "nct6779" in out and "1880 rpm at 100 %" in out and "steady after 3 s" in out
     assert any(s["pwm1"] == "255" and s["pwm2"] == "130" for s in seen)             # one at a time: the others stay as they were
     assert (board / "pwm1_enable").read_text().strip() == "5" and (board / "pwm1").read_text().strip() == "102"
-    assert '[[fans]]' in out and 'output = { chip = "nct6779", pwm = 1 }' in out
+    assert '[[fans]]' in out and 'output = { chip = "nct6779", pwm = 1 }' in out and "expected_rpm = 1880" in out
 
 
 def test_probe_stops_when_something_is_hot(tmp_path, capsys, monkeypatch):
     root = sys_tree(tmp_path)
     (root / "class/hwmon/hwmon11/temp2_input").write_text("75000\n")
     monkeypatch.setattr(fans.time, "sleep", lambda s: None)
-    fans.main(["probe", "--seconds", "1", "--sys-root", str(root)])
+    fans.main(["probe", "--seconds", "15", "--sys-root", str(root)])
     assert "stopped:" in capsys.readouterr().out
     assert (root / "class/hwmon/hwmon0/pwm1_enable").read_text().strip() == "5"
+
+
+def test_probe_waits_for_a_slow_fan_to_stop_speeding_up_and_reports_its_steady_speed(tmp_path, capsys, monkeypatch):
+    root = sys_tree(tmp_path)
+    rpm_file = root / "class/hwmon/hwmon0/fan1_input"
+    ramp = iter([0, 900, 2100, 3300, 4200, 4700, 4950, 4990, 5000, 5000, 5000, 5000, 5000, 5000, 5000])      # a fan that needs ten seconds to reach 5000 rpm
+    last = [0]
+
+    def sleep(seconds):
+        last[0] = next(ramp, 5000)
+        rpm_file.write_text(f"{last[0]}\n")
+    monkeypatch.setattr(fans.time, "sleep", sleep)
+    fans.main(["probe", "--seconds", "20", "--sys-root", str(root)])
+    out = capsys.readouterr().out
+    assert "pwm1: 5000 rpm at 100 % (steady after 9 s; highest 5000)" in out and "expected_rpm = 5000" in out
+
+
+def test_probe_says_when_the_speed_never_settles(tmp_path, capsys, monkeypatch):
+    root = sys_tree(tmp_path)
+    rpm_file = root / "class/hwmon/hwmon0/fan1_input"
+    n = [0]
+
+    def sleep(seconds):
+        n[0] += 1
+        rpm_file.write_text(f"{1000 + 300 * n[0]}\n")                 # it keeps speeding up
+    monkeypatch.setattr(fans.time, "sleep", sleep)
+    fans.main(["probe", "--seconds", "15", "--sys-root", str(root)])
+    assert "still changing after 15 s" in capsys.readouterr().out
+
+
+def test_probe_gives_up_on_an_output_with_no_fan_and_moves_on(tmp_path, capsys, monkeypatch):
+    root = sys_tree(tmp_path)
+    (root / "class/hwmon/hwmon0/fan2_input").write_text("0\n")
+    slept = []
+    monkeypatch.setattr(fans.time, "sleep", lambda s: slept.append(s))
+    fans.main(["probe", "--seconds", "20", "--sys-root", str(root)])
+    assert "0 rpm at 100 %" in capsys.readouterr().out and slept.count(1) < 3 * 20          # not the whole 20 s for each of the empty outputs
+
+
+@pytest.mark.parametrize("seconds", ["8", "14", "601"])
+def test_probe_refuses_a_time_too_short_or_too_long(seconds, capsys):
+    with pytest.raises(SystemExit):
+        fans.main(["probe", "--seconds", seconds])
+    assert "--seconds must be between 15 and 600" in capsys.readouterr().err
+
+
+def slow_fan_config(**settings):
+    return config(settings={"interval_s": 5, "average_window_s": 5, "step_up_pct": 100, "step_down_pct": 100, **settings},
+                  fans=[{"name": "GPU 1", "output": {"chip": "nct6779", "pwm": 1}, "sensors": ["gpu1"], "curve": [[30, 100], [60, 100]], "expected_rpm": 4000}])
+
+
+def test_a_fan_far_below_its_expected_speed_is_reported_after_the_time(tmp_path):
+    root = sys_tree(tmp_path)
+    (root / "class/hwmon/hwmon0/fan1_input").write_text("2500\n")        # 100 % should give about 4000: 2500 is below 75 % of it
+    now = [0.0]
+    f = fans.Fans(slow_fan_config(), str(root), clock=lambda: now[0])
+    f.take_over()
+    assert f.cycle()["alerts"] == []
+    now[0] = 59
+    assert f.cycle()["alerts"] == []
+    now[0] = 61
+    state = f.cycle()
+    assert state["fans"][0]["slow"] is True and state["fans"][0]["expected_rpm"] == 4000
+    assert state["alerts"][0]["level"] == "warn" and "2500 rpm at 100 %" in state["alerts"][0]["message"] and "4000" in state["alerts"][0]["message"]
+    (root / "class/hwmon/hwmon0/fan1_input").write_text("3900\n")        # it speeds up: the alert goes
+    now[0] = 66
+    assert f.cycle()["alerts"] == []
+
+
+def test_the_expected_speed_follows_the_duty_and_a_low_duty_is_not_judged(tmp_path):
+    root = sys_tree(tmp_path)
+    now = [0.0]
+    cfg = config(fans=[{"name": "GPU 1", "output": {"chip": "nct6779", "pwm": 1}, "sensors": ["gpu1"], "curve": [[30, 90], [60, 90]], "expected_rpm": 4000}])
+    f = fans.Fans(cfg, str(root), clock=lambda: now[0])
+    f.take_over()
+    (root / "class/hwmon/hwmon0/fan1_input").write_text("3000\n")        # 90 % of 4000 = 3600, and 3000 is above 75 % of that: fine
+    f.cycle()
+    now[0] = 300
+    assert f.cycle()["alerts"] == []
+    (root / "class/hwmon/hwmon0/fan1_input").write_text("1000\n")
+    cfg_low = config(fans=[{"name": "GPU 1", "output": {"chip": "nct6779", "pwm": 1}, "sensors": ["gpu1"], "curve": [[30, 40], [60, 40]], "expected_rpm": 4000}])
+    g = fans.Fans(cfg_low, str(root), clock=lambda: now[0])
+    g.take_over()
+    g.cycle()
+    now[0] = 900
+    assert g.cycle()["alerts"] == []                                      # at 40 % the speed is not judged (slow_min_duty_pct = 80)
+
+
+def test_a_fan_without_expected_rpm_is_never_called_slow_and_zero_rpm_is_the_stall_alert(tmp_path):
+    root = sys_tree(tmp_path)
+    now = [0.0]
+    (root / "class/hwmon/hwmon0/fan1_input").write_text("500\n")
+    f = fans.Fans(config(settings={"interval_s": 5}), str(root), clock=lambda: now[0])
+    f.take_over()
+    f.cycle()
+    now[0] = 1000
+    state = f.cycle()
+    assert state["fans"][0]["slow"] is False and state["fans"][0]["expected_rpm"] is None
+    g = fans.Fans(slow_fan_config(), str(root), clock=lambda: now[0])
+    g.take_over()
+    (root / "class/hwmon/hwmon0/fan1_input").write_text("0\n")
+    g.cycle()
+    now[0] = 2000
+    state = g.cycle()
+    assert state["fans"][0]["slow"] is False and state["fans"][0]["stalled"] is True       # 0 rpm: stalled, not slow
+
+
+@pytest.mark.parametrize("value", [0, 50, -3, "fast", True, 500000])
+def test_a_wrong_expected_rpm_is_refused(value):
+    fan = {"name": "GPU 1", "output": {"chip": "nct6779", "pwm": 1}, "sensors": ["gpu1"], "curve": [[40, 20], [60, 60]], "expected_rpm": value}
+    with pytest.raises(fans.ConfigError, match="expected_rpm"):
+        config(fans=[fan])

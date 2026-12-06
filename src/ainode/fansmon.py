@@ -2,7 +2,7 @@
 
 The node never sets a fan. The daemon runs as root on its own and the node's user cannot make it write anywhere: the node reads one JSON file
 and reports it. No daemon (the default) is not an error: nothing is reported and nothing warns. A daemon that has stopped updating its file,
-a fan that is told to run and does not turn, a sensor that cannot be read: these warn.
+a fan that is told to run and does not turn (or far slower than the speed it measured at 100 %), a sensor that cannot be read: these warn.
 """
 from __future__ import annotations
 

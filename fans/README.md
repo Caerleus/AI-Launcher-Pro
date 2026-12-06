@@ -10,7 +10,7 @@ It is for machines like a passive datacenter GPU (MI50, Tesla) cooled by case fa
 | `ainode-fans.service` | `/etc/systemd/system/ainode-fans.service` |
 | `ainode-fans.toml.example` | `/etc/ainode-fans.toml`, only if that file does not exist; it is yours after that |
 
-The node never sets a fan. It reads `/run/ainode-fans/state.json` (`node_fans`, the Fans card of the page) and warns in `node_status` when the daemon stops updating, a fan told to run stays at 0 rpm, or a sensor cannot be read.
+The node never sets a fan. It reads `/run/ainode-fans/state.json` (`node_fans`, the Fans card of the page) and warns in `node_status` when the daemon stops updating, a fan told to run stays at 0 rpm or turns far slower than expected, or a sensor cannot be read.
 
 ## Turning it on
 
@@ -23,11 +23,15 @@ sudo ainode-fans run --dry-run --once  # read and decide, write nothing
 sudo systemctl enable --now ainode-fans
 ```
 
-`probe` stops when any sensor reaches `--max-temp` (70 C by default) and puts every output back as it found it. Watch the machine while it runs: a fan that is not in the case's airflow is told to run too.
+`probe` keeps each output at 100 % until the fan's speed is steady (three readings in a row within 2 %), for at most `--seconds` (20 by default, 15 at least: a big fan needs more than 8 s to reach its top speed, and a short test reads it still speeding up). It prints the steady speed and the highest one seen, and says so when the speed never settled. An output that is still at 0 rpm after 10 s has no fan and is skipped. It stops when any sensor reaches `--max-temp` (70 C by default) and puts every output back as it found it. Watch the machine while it runs: a fan that is not in the case's airflow is told to run too.
+
+With two fans on one header the board reads the speed of one tach wire, whichever the splitter passes on: the number is that of one of them, not of both.
 
 ## How it decides
 
 Each `[[fans]]` entry follows the **hottest** of its `sensors` (a GPU's junction and memory, the CPU) through a `curve` of `[temperature, duty]` points, averaged over `average_window_s`, limited to `duty_min`..`duty_max`, and moved by at most `step_up_pct` / `step_down_pct` per cycle. Several fans can share one output (three fans on one header are one `[[fans]]` entry).
+
+**Speed check.** Put the steady speed `probe` printed in a fan as `expected_rpm` (its speed at 100 %). The daemon then reports a fan that, at `slow_min_duty_pct` (80) or more, turns below `slow_below_pct` (75) of the speed it should have at that duty (`expected_rpm` scaled by the duty) for `slow_after_s` (60): a dying bearing, a blocked blade, a fan on the wrong header. It is a warning (`node_fans`, `node_status`); 0 rpm stays the stall alert.
 
 Safe by default: a sensor that cannot be read sends its fans to `sensor_lost_duty_pct` (100), a sensor at `critical_temp_c` sends them to 100 %, and when the daemon stops it gives every output back as it found it (the board's automatic mode).
 
