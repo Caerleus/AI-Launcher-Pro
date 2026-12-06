@@ -487,8 +487,9 @@ def cmd_probe(a):
             except OSError as e:
                 print(f"COULD NOT RESTORE {pwm}: {e}", file=sys.stderr)
         rows.append((h, n, rpm))
-        state = f"steady after {took} s" if steady else f"still changing after {took} s: raise --seconds before trusting it"
-        print(f"{h['name']:<10} {h['pci'] or '':<13} pwm{n}: " + (f"{rpm} rpm at 100 % ({state}; highest {top})" if rpm is not None else "no rpm reading"))
+        state = (f"steady after {took} s" if steady else "no fan turning: nothing on this output, or it does not report its speed" if not top
+                 else f"still changing after {took} s: raise --seconds before trusting it")
+        print(f"{h['name']:<10} {h['pci'] or '':<13} pwm{n}: " + (f"{rpm} rpm at 100 % ({state}" + (f"; highest {top})" if top else ")") if rpm is not None else "no rpm reading"))
     print("\nA configuration starts from these (name each fan, choose its sensors and curve; see ainode-fans.toml.example):\n")
     for h, n, rpm in rows:
         if rpm:

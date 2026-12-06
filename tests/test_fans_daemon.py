@@ -317,7 +317,8 @@ def test_probe_gives_up_on_an_output_with_no_fan_and_moves_on(tmp_path, capsys, 
     slept = []
     monkeypatch.setattr(fans.time, "sleep", lambda s: slept.append(s))
     fans.main(["probe", "--seconds", "20", "--sys-root", str(root)])
-    assert "0 rpm at 100 %" in capsys.readouterr().out and slept.count(1) < 3 * 20          # not the whole 20 s for each of the empty outputs
+    out = capsys.readouterr().out
+    assert "0 rpm at 100 % (no fan turning" in out and "still changing" not in out.split("pwm2")[1].split("\n")[0] and slept.count(1) < 3 * 20          # not the whole 20 s for each of the empty outputs
 
 
 @pytest.mark.parametrize("seconds", ["8", "14", "601"])
