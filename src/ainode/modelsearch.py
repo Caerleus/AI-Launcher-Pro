@@ -55,11 +55,11 @@ class HeaderCache:
             entries = self._load()
             hit = entries.get(path)
             if isinstance(hit, dict) and hit.get("size") == size and hit.get("mtime") == mtime and isinstance(hit.get("header"), dict) \
-                    and (not hit["header"].get("ok") or "mtp_layers" in hit["header"]):          # an entry written before the MTP key existed is read again
+                    and hit.get("v") == gguf.READER_VERSION:                  # an entry written by an older reader (it missed keys) is read again
                 return hit["header"]
         header = self._reader(path)
         with self._lock:
-            self._load()[path] = {"size": size, "mtime": mtime, "header": header}
+            self._load()[path] = {"size": size, "mtime": mtime, "header": header, "v": gguf.READER_VERSION}
             self.dirty = True
         return header
 

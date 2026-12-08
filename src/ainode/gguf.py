@@ -13,6 +13,7 @@ import struct
 from pathlib import Path
 
 MAGIC = b"GGUF"
+READER_VERSION = 2                           # raise it when the reader learns to see more: cached headers of an older reader are read again (2: keys after the tokenizer)
 MAX_HEADER_BYTES = 16 * 1024 * 1024          # bytes actually read (the lengths of the vocabulary's texts count; the bytes seeked over do not)
 MAX_KEYS = 100_000
 MAX_TOKENIZER_SKIP = 256 * 1024 * 1024        # the most one tokenizer value may have us seek over (a vocabulary is a few MB); any other value: MAX_HEADER_BYTES

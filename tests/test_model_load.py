@@ -371,7 +371,7 @@ def test_a_file_that_loads_clears_an_old_failure(make_service, machine, tmp_path
     assert svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1"}, "test")["ok"]
 
 
-def test_an_old_header_cache_entry_without_the_mtp_key_is_read_again(tmp_path):
+def test_an_old_header_cache_entry_from_an_older_reader_is_read_again(tmp_path):
     calls = []
     f = tmp_path / "m.gguf"
     f.write_bytes(b"1234")
@@ -457,3 +457,21 @@ def test_the_node_default_for_the_prompt_cache_comes_from_the_config(make_servic
     assert r["cache_ram"] == 4096
     assert svc.dispatch("model_load_options", {}, "test")["defaults"]["cache_ram_choices"] == [0, 4096]
     assert svc.dispatch("model_load_preview", {"file": f, "image": "img906", "gpus": "1", "cache_ram": 0}, "test")["cache_ram"] == 0      # asking for off wins over the default
+
+
+def test_a_cached_header_that_missed_keys_after_the_tokenizer_is_read_again(tmp_path):
+    """The node cached mtp_layers None for the Qwen3.8 file before the reader looked past the tokenizer; with the same size and time it must still be re-read."""
+    import json as _json
+    from ainode import gguf
+    f = tmp_path / "m.gguf"
+    f.write_bytes(b"1234")
+    st = f.stat()
+    stale = {"ok": True, "architecture": "qwen35", "mtp_layers": None, "quant": None}
+    (tmp_path / "cache.json").write_text(_json.dumps({str(f): {"size": st.st_size, "mtime": st.st_mtime, "header": stale}}))
+    calls = []
+    fresh = {"ok": True, "architecture": "qwen35", "mtp_layers": 1, "quant": "IQ3_S"}
+    cache = HeaderCache(tmp_path / "cache.json", lambda p: calls.append(p) or fresh)
+    assert search([(str(tmp_path), "config")], 1, cache, {})["models"][0]["mtp_layers"] == 1 and len(calls) == 1
+    again = HeaderCache(tmp_path / "cache.json", lambda p: calls.append(p) or fresh)               # now saved with the reader's version: not read a third time
+    assert search([(str(tmp_path), "config")], 1, again, {})["models"][0]["mtp_layers"] == 1 and len(calls) == 1
+    assert gguf.READER_VERSION >= 2
