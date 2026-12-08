@@ -23,16 +23,27 @@ def _kv(key: str, vtype: int, value) -> bytes:
     return _str(key) + struct.pack("<I", vtype) + body
 
 
-def make_gguf(path, arch="llama", ftype=15, extra_before=b"", n_extra=0, tokenizer=True, version=3, name="Test Model"):
-    """A small but valid GGUF: wanted keys, optionally something before them, then a tokenizer array that a reader must not walk through."""
+def make_gguf(path, arch="llama", ftype=15, extra_before=b"", n_extra=0, tokenizer=True, version=3, name="Test Model", extra_after=b"", n_after=0,
+               n_tokens_real=5):
+    """A small but valid GGUF: wanted keys, optionally something before them, then a tokenizer array that a reader must not walk through; `extra_after` (with
+    `n_after` keys) is written after the tokenizer, as some real files do."""
     keys = [_kv("general.architecture", STR, arch), _kv("general.name", STR, name), _kv("general.file_type", U32, ftype),
             _kv(f"{arch}.context_length", U32, 32768), _kv(f"{arch}.block_count", U32, 40), _kv(f"{arch}.expert_count", U32, 8)]
     body = extra_before + b"".join(keys)
     count = len(keys) + n_extra
-    if tokenizer:
+    if tokenizer == "real":
+        # what real files carry: a scalar, a long array of texts, an array of numbers (n_tokens texts of a few bytes each)
+        n_tokens = n_tokens_real
+        body += _str("tokenizer.ggml.model") + struct.pack("<I", STR) + _str("gpt2")
+        body += _str("tokenizer.ggml.tokens") + struct.pack("<I", ARR) + struct.pack("<IQ", STR, n_tokens) + b"".join(_str(f"tok{i}") for i in range(n_tokens))
+        body += _str("tokenizer.ggml.token_type") + struct.pack("<I", ARR) + struct.pack("<IQ", U32, n_tokens) + struct.pack(f"<{n_tokens}I", *([1] * n_tokens))
+        count += 3
+    elif tokenizer:
         # a string array with a huge count and no data behind it: reading it would run off the end of the file
         body += _str("tokenizer.ggml.tokens") + struct.pack("<I", ARR) + struct.pack("<IQ", STR, 10**9)
         count += 1
+    body += extra_after
+    count += n_after
     path.write_bytes(b"GGUF" + struct.pack("<IQQ", version, 0, count) + body)
     return path
 
@@ -223,3 +234,29 @@ def test_the_name_wins_over_a_generic_file_type_in_the_header(tmp_path):
     by = {m["file"]: m for m in search([(str(tmp_path), "config")], 0, HeaderCache(None), {})["models"]}
     assert by["x-IQ3_S.gguf"]["quant"] == "IQ3_S" and by["x-IQ3_S.gguf"]["quant_header"] == "BF16"
     assert by["plain.gguf"]["quant"] == "Q4_K_M" and "quant_header" not in by["plain.gguf"]
+
+
+def test_keys_written_after_the_tokenizer_are_read_too(tmp_path):
+    """Some real files write general.file_type and <arch>.nextn_predict_layers after the tokenizer: stopping there lost both (08/12)."""
+    after = _kv("qwen35.nextn_predict_layers", U32, 1)
+    f = make_gguf(tmp_path / "a.gguf", arch="qwen35", ftype=26, tokenizer="real", extra_after=after, n_after=1)
+    h = read_header(f)
+    assert h["ok"] and h["mtp_layers"] == 1 and h["quant"] == "IQ3_S" and h["layers"] == 40
+
+
+def test_a_tokenizer_with_a_real_sized_vocabulary_is_stepped_over(tmp_path):
+    f = make_gguf(tmp_path / "big.gguf", arch="qwen35", tokenizer="real", n_tokens_real=300_000, extra_after=_kv("qwen35.nextn_predict_layers", U32, 1), n_after=1)
+    h = read_header(f)
+    assert h["ok"] and h["mtp_layers"] == 1 and h["architecture"] == "qwen35"
+
+
+def test_a_tokenizer_that_cannot_be_stepped_over_still_gives_what_came_before(tmp_path):
+    h = read_header(make_gguf(tmp_path / "x.gguf", extra_after=_kv("llama.nextn_predict_layers", U32, 1), n_after=1))      # the fake tokenizer claims 10**9 texts
+    assert h["ok"] and h["quant"] == "Q4_K_M" and h["context_length"] == 32768 and h["mtp_layers"] is None
+
+
+def test_a_file_cut_short_inside_the_tokenizer_gives_what_came_before(tmp_path):
+    f = make_gguf(tmp_path / "c.gguf", tokenizer="real", n_tokens_real=1000)
+    f.write_bytes(f.read_bytes()[:-3000])
+    h = read_header(f)
+    assert h["ok"] and h["quant"] == "Q4_K_M" and h["layers"] == 40

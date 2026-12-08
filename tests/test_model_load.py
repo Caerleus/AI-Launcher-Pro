@@ -335,7 +335,8 @@ def mtp_model(tmp_path):
     from test_model_search import _kv, U32
     d = tmp_path / "models"
     d.mkdir(exist_ok=True)
-    return str(make_gguf(d / "Swift-IQ3_S-mtp.gguf", arch="qwen35", extra_before=_kv("qwen35.nextn_predict_layers", U32, 1), n_extra=1))
+    # as in the real Qwen3.8 file: the MTP key comes last, after the tokenizer
+    return str(make_gguf(d / "Swift-IQ3_S-mtp.gguf", arch="qwen35", tokenizer="real", extra_after=_kv("qwen35.nextn_predict_layers", U32, 1), n_after=1))
 
 
 def test_a_file_with_an_mtp_head_is_flagged_before_the_load(make_service, machine, tmp_path):

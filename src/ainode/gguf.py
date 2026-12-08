@@ -1,9 +1,11 @@
 """What a .gguf file says about itself, read from its header without loading the model.
 
 A GGUF file starts with `GGUF`, a version, the number of tensors and the number of key/value pairs; the pairs come first and the tensors after. The pairs
-the node wants (architecture, name, size label, quantisation, context length, layers, experts) sit before the tokenizer's big arrays, so the reader stops at
-the first `tokenizer.` key: a 25 GB file costs a few hundred KB of reading. Nothing here runs the file, loads it or writes anything; a file that is not a
-GGUF, is cut short or lies about its sizes gives `{"ok": False, "why": ...}`, never an exception.
+the node wants (architecture, name, size label, quantisation, context length, layers, experts, MTP head) usually sit before the tokenizer's big arrays, but
+not always: some files write `general.file_type` or `<arch>.nextn_predict_layers` after the tokenizer. So the reader goes through every pair and only steps
+over the tokenizer's values (it reads the length of each text of the vocabulary and seeks past it): a 25 GB file costs a few MB of reading, never the
+tensors. If the tokenizer cannot be stepped over (too long, cut short), what was found before it is reported. Nothing here runs the file, loads it or writes
+anything; a file that is not a GGUF, is cut short before the tokenizer or lies about its sizes gives `{"ok": False, "why": ...}`, never an exception.
 """
 from __future__ import annotations
 
@@ -11,8 +13,9 @@ import struct
 from pathlib import Path
 
 MAGIC = b"GGUF"
-MAX_HEADER_BYTES = 16 * 1024 * 1024          # a header that needs more than this to reach the wanted keys is not read any further
+MAX_HEADER_BYTES = 16 * 1024 * 1024          # bytes actually read (the lengths of the vocabulary's texts count; the bytes seeked over do not)
 MAX_KEYS = 100_000
+MAX_TOKENIZER_SKIP = 256 * 1024 * 1024        # the most one tokenizer value may have us seek over (a vocabulary is a few MB); any other value: MAX_HEADER_BYTES
 MAX_STRING = 1024 * 1024
 MAX_ITEMS = 4_000_000                        # items of one array we are willing to step over
 
@@ -33,6 +36,7 @@ class _Short(Exception):
 class _Reader:
     def __init__(self, f):
         self.f, self.used = f, 0
+        self.skip_limit = MAX_HEADER_BYTES
 
     def take(self, n: int) -> bytes:
         if n < 0 or self.used + n > MAX_HEADER_BYTES:
@@ -44,10 +48,9 @@ class _Reader:
         return data
 
     def skip(self, n: int) -> None:
-        if n < 0 or self.used + n > MAX_HEADER_BYTES:
+        if n < 0 or n > self.skip_limit:
             raise _Short("the header is larger than the node reads")
-        self.f.seek(n, 1)
-        self.used += n
+        self.f.seek(n, 1)                                       # seeking costs nothing: a cut-short file shows up at the next read
 
     def number(self, vtype: int):
         return struct.unpack(_STRUCT[vtype], self.take(_FIXED[vtype]))[0]
@@ -101,14 +104,26 @@ def read_header(path: str | Path) -> dict:
             if count > MAX_KEYS:
                 return {"ok": False, "why": "the header claims too many keys"}
             found: dict[str, object] = {}
-            for _ in range(count):
-                key = rd.string()
-                if key.startswith("tokenizer."):
-                    break                                       # everything wanted comes before the tokenizer
-                vtype = struct.unpack("<I", rd.take(4))[0]
-                value = rd.value(vtype)
-                if value is not None:
-                    found[key] = value
+            past_tokenizer = False
+            try:
+                for _ in range(count):
+                    key = rd.string()
+                    vtype = struct.unpack("<I", rd.take(4))[0]
+                    if key.startswith("tokenizer."):
+                        past_tokenizer = True
+                        rd.skip_limit = MAX_TOKENIZER_SKIP
+                        try:
+                            rd.skip_value(vtype)                # its arrays are huge and not wanted
+                        finally:
+                            rd.skip_limit = MAX_HEADER_BYTES
+                        continue
+                    value = rd.value(vtype)
+                    if value is not None:
+                        found[key] = value
+            except (_Short, struct.error):
+                if not past_tokenizer:
+                    raise
+                # the tokenizer could not be stepped over: report what came before it
     except _Short as e:
         return {"ok": False, "why": str(e)}
     except (OSError, struct.error) as e:
