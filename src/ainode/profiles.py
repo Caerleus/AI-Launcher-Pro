@@ -97,18 +97,20 @@ def check_profile(profile: Profile, presets: dict[str, Preset], gpu_keys: list[s
         except BadRequest as e:
             problems.append(f"{where}: {e}")
             cards = ()
-        if config is not None and cards:
+        if config is not None and cards and not preset.is_command:
             try:
                 preset.image_for(config.backend_of(cards))
             except ConfigError as e:
                 problems.append(f"{where}: {e}")
             except KeyError as e:
                 problems.append(f"{where}: {e.args[0]}")
+        if preset.is_command and step.context is not None:
+            problems.append(f"{where}: a command preset has no context to choose")
         if step.gpu == "cpu" and not preset.allows_cpu:
             problems.append(f"{where}: the preset cannot run on the cpu (it needs \"cpu\" under gpus and an image for the cpu)")
         if preset.gpus and step.gpu not in preset.gpus:
             problems.append(f"{where}: the preset does not allow gpu '{step.gpu}' (allowed: {', '.join(sorted(preset.gpus))})")
-        if step.context is not None and not 512 <= step.context <= preset.context_limit:
+        if step.context is not None and not preset.is_command and not 512 <= step.context <= preset.context_limit:
             problems.append(f"{where}: context {step.context} is outside 512..{preset.context_limit}")
         for card in cards:
             if card in used_cards:

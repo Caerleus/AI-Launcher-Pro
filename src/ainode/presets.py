@@ -38,6 +38,15 @@ class GpuVariant(BaseModel):
     cache: CacheTypes | None = None
 
 
+def check_env(v: dict[str, str]) -> dict[str, str]:
+    for name, value in v.items():
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f"environment name {name!r} must be capital letters, digits and '_' (at most 64 characters)")
+        if not isinstance(value, str) or len(value) > 512 or "\x00" in value or "\n" in value or "\r" in value:
+            raise ValueError(f"the value of {name} must be a single line of text (at most 512 characters)")
+    return v
+
+
 class BackendExtras(BaseModel):
     """Extras for one backend, still only from the preset file: engine arguments and container environment."""
     model_config = ConfigDict(extra="forbid")
@@ -54,32 +63,68 @@ class BackendExtras(BaseModel):
     @field_validator("env")
     @classmethod
     def _env_names(cls, v: dict[str, str]) -> dict[str, str]:
-        for name, value in v.items():
-            if not _ENV_NAME.fullmatch(name):
-                raise ValueError(f"environment name {name!r} must be capital letters, digits and '_' (at most 64 characters)")
-            if not isinstance(value, str) or len(value) > 512 or "\x00" in value or "\n" in value or "\r" in value:
-                raise ValueError(f"the value of {name} must be a single line of text (at most 512 characters)")
+        return check_env(v)
+
+
+class CommandSpec(BaseModel):
+    """A preset that is not a container of llama-server but a server the owner starts with a command (for example one that needs a Python server and its own engine).
+    The commands come only from the preset file, as arguments of a list (never a shell string). `start` must return at once (it starts the server in the background:
+    the node never holds its output); `stop` must end it, and the node runs it before it frees the cards for another model. The node says the server is ready when
+    GET `health_path` on the preset's port answers 200, and running when it still does."""
+    model_config = ConfigDict(extra="forbid")
+    start: list[str] = Field(min_length=1)
+    stop: list[str] = Field(min_length=1)
+    workdir: str | None = None                       # absolute path the commands run in (default: the node's own)
+    env: dict[str, str] = Field(default_factory=dict)
+    health_path: str = Field("/v1/models", pattern=r"^/[A-Za-z0-9._~/-]{0,200}$")
+    timeout_seconds: int | None = Field(None, ge=10, le=3600)      # how long to wait for health (default: the node's load_timeout_seconds)
+    log: str | None = None                           # absolute path of the server's own log file: preset_log shows its last lines
+
+    @field_validator("start", "stop")
+    @classmethod
+    def _argv(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(a, str) or "\x00" in a for a in v):
+            raise ValueError("arguments must be text without NUL characters")
+        if not v[0].startswith("/"):
+            raise ValueError("the first argument must be the absolute path of a program or script")
         return v
+
+    @field_validator("workdir", "log")
+    @classmethod
+    def _workdir(cls, v: str | None) -> str | None:
+        if v is not None and (not v.startswith("/") or ".." in Path(v).parts or "\x00" in v):
+            raise ValueError("must be an absolute path without '..'")
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _env(cls, v: dict[str, str]) -> dict[str, str]:
+        return check_env(v)
 
 
 class Preset(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern=_ID)
     description: str = ""
-    file: str                                    # model file name, no directories
-    folders: list[str] = Field(min_length=1)     # where to look for the file (absolute paths)
+    file: str | None = None                      # model file name, no directories (not for a command preset)
+    folders: list[str] = Field(default_factory=list)     # where to look for the file (absolute paths)
+    command: CommandSpec | None = None           # instead of file / image / context: a server the owner starts with commands (see CommandSpec)
     image: str | None = Field(None, pattern=_IMAGE)         # one image for every backend ... (exactly one of image / images)
     images: dict[str, Any] = Field(default_factory=dict)    # ... or one per backend: rocm, cuda (nvidia), vulkan, intel, cpu
     #                                                       (cpu may itself be a map CPU level -> image: baseline, avx, avx2, avx512, amx)
     requires_cpu: str | None = None                         # the lowest CPU instruction-set level the image(s) need (checked for every backend)
     cpu_exclusive: bool = True                              # on the cpu, load this preset only when no other cpu container runs (it frees them)
     port: int = Field(ge=1024, le=65535)
-    context: int = Field(ge=512, le=1_048_576)
+    context: int | None = Field(None, ge=512, le=1_048_576)
     context_max: int | None = Field(None, ge=512, le=1_048_576)   # largest context a client may ask for (default: the largest listed here)
     cache: CacheTypes = CacheTypes()
     gpus: dict[str, GpuVariant] = Field(default_factory=dict)   # keys: "0", "1", ..., "both"
     args: list[str] = Field(default_factory=list)               # engine arguments, from the preset only
     backends: dict[str, BackendExtras] = Field(default_factory=dict)   # per-backend extras: backends.nvidia.args / env
+
+    @property
+    def is_command(self) -> bool:
+        return self.command is not None
 
     @property
     def allows_cpu(self) -> bool:
@@ -110,18 +155,33 @@ class Preset(BaseModel):
 
     @property
     def context_limit(self) -> int:
-        return self.context_max or max([self.context] + [v.context for v in self.gpus.values() if v.context])
+        return self.context_max or max([self.context or 0] + [v.context for v in self.gpus.values() if v.context])
 
     @model_validator(mode="after")
     def _cpu_rules(self) -> "Preset":
         if self.requires_cpu is not None and self.requires_cpu not in LEVELS:
             raise ValueError(f"requires_cpu must be one of: {', '.join(LEVELS)}")
-        if "cpu" in self.gpus and not self.image and "cpu" not in self.images:
+        if self.command is None and "cpu" in self.gpus and not self.image and "cpu" not in self.images:
             raise ValueError("it lists the gpu 'cpu' but has no image for the cpu (images: {cpu: ...})")
         return self
 
     @model_validator(mode="after")
+    def _kind(self) -> "Preset":
+        if self.command is not None:
+            extra = [n for n, v in (("file", self.file), ("folders", self.folders), ("image", self.image), ("images", self.images), ("context", self.context),
+                                    ("args", self.args), ("backends", self.backends), ("requires_cpu", self.requires_cpu)) if v]
+            if extra:
+                raise ValueError(f"a command preset does not take {', '.join(extra)}: the commands do all of it")
+            if not self.gpus or "cpu" in self.gpus:
+                raise ValueError("a command preset must list the cards it occupies under gpus (for example \"1,2\": {}), never cpu")
+        elif not self.file or not self.folders or self.context is None:
+            raise ValueError("a preset needs file, folders and context (or a command)")
+        return self
+
+    @model_validator(mode="after")
     def _one_image_form(self) -> "Preset":
+        if self.command is not None:
+            return self
         if self.image and self.images:
             raise ValueError("use either 'image' (one image for every backend) or 'images' (one per backend), not both")
         if not self.image and not self.images:
@@ -151,7 +211,9 @@ class Preset(BaseModel):
 
     @field_validator("file")
     @classmethod
-    def _file_is_a_name(cls, v: str) -> str:
+    def _file_is_a_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
         if not v or "/" in v or "\\" in v or v in (".", "..") or "\x00" in v:
             raise ValueError("must be a plain file name (no directories)")
         return v
@@ -168,8 +230,8 @@ class Preset(BaseModel):
     @classmethod
     def _gpu_keys(cls, v: dict[str, GpuVariant]) -> dict[str, GpuVariant]:
         for k in v:
-            if not re.fullmatch(r"\d+|both|cpu", k):
-                raise ValueError(f"GPU key {k!r} must be a card number, 'both' or 'cpu'")
+            if not re.fullmatch(r"\d+|\d+(,\d+)+|both|cpu", k):
+                raise ValueError(f"GPU key {k!r} must be a card number, a list of cards ('1,2'), 'both' or 'cpu'")
         return v
 
     @field_validator("args")

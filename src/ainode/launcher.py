@@ -22,7 +22,7 @@ from .inventory import LEVELS
 from .engines import EngineStore
 from .executor import Executor
 from .gpubackends import GPU_LABEL, backend_for
-from .presets import Preset
+from .presets import CommandSpec, Preset
 
 
 class LaunchError(Exception):
@@ -61,6 +61,7 @@ class LoadPlan:
     preset_args: tuple[str, ...] = ()
     backend_args: tuple[str, ...] = ()
     backend: str = ""
+    command: CommandSpec | None = None             # a command preset: argv is its `start`, and nothing runs in docker
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,11 @@ class Launcher:
         variant = preset.gpus.get(gpu)
         if preset.gpus and variant is None:
             raise BadRequest(f"preset '{preset_id}' does not allow gpu '{gpu}' (allowed: {', '.join(sorted(preset.gpus))})")
+        if preset.command is not None:
+            if context is not None:
+                raise BadRequest(f"preset '{preset_id}' is started by a command: it has no context to choose")
+            spec = preset.command
+            return LoadPlan(preset_id, gpu, cards, 0, self.name_of(preset_id), preset.port, "", self._command_argv(spec, spec.start), "", False, command=spec)
         chosen = context if context is not None else (variant.context if variant and variant.context else preset.context)
         if not 512 <= chosen <= preset.context_limit:
             raise BadRequest(f"context {chosen} is outside the allowed range 512..{preset.context_limit} for '{preset_id}'")
@@ -196,6 +202,31 @@ class Launcher:
         argv += ["--detach=true", image, engine or ENGINE_BINARY, *node_args, *preset.args, *extras.args]
         return LoadPlan(preset_id, gpu, cards, chosen, container, preset.port, model_dir, tuple(argv), image, preset.cpu_exclusive,
                         tuple(node_args), tuple(preset.args), tuple(extras.args), backend)
+
+    @staticmethod
+    def _command_argv(spec: CommandSpec, argv: list[str]) -> tuple[str, ...]:
+        """A command of a command preset, run in its folder and with its variables through `env` (the executor takes only an argument list)."""
+        prefix = ["env"] + (["-C", spec.workdir] if spec.workdir else []) + [f"{k}={v}" for k, v in spec.env.items()]
+        return tuple(prefix + list(argv)) if len(prefix) > 1 else tuple(argv)
+
+    def _command_preset_of(self, name: str) -> Preset | None:
+        """The command preset behind a container name, or None for anything else (a docker container, or a name the node does not know)."""
+        if not name.startswith(self.config.container_prefix):
+            return None
+        preset = self.presets.get(name.removeprefix(self.config.container_prefix))
+        return preset if preset is not None and preset.command is not None else None
+
+    def _command_answers(self, preset: Preset) -> bool:
+        got = http_get(self._probe_host(), preset.port, preset.command.health_path)
+        return got is not None and got[0] == 200
+
+    def _remove(self, name: str) -> None:
+        """Take a model away: `docker rm -f` for a container, the `stop` command for a command preset."""
+        preset = self._command_preset_of(name)
+        if preset is None:
+            self.executor.run(["docker", "rm", "-f", name])
+        else:
+            self.executor.run(self._command_argv(preset.command, preset.command.stop), timeout=120)
 
     def engine_of(self, image: str) -> tuple[str | None, str]:
         """Where `image` keeps the engine and who said so: (path, "config") from engine_paths in config.yaml, (path, "registered") from the node's own
@@ -252,12 +283,12 @@ class Launcher:
         flags = [] if running_only else ["-a"]
         r = self.executor.run(["docker", "ps", *flags, "--filter", f"name=^{self.config.container_prefix}", "--format", "{{.Names}}"])
         names = [n for n in r.stdout.split() if n.startswith(self.config.container_prefix)] if r.ok else []
+        out = self._command_containers()
         if not names:
-            return []
+            return out
         r = self.executor.run(["docker", "inspect", "--format",
                                "{{.Name}}|{{.State.Status}}|{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}", *names])
         labels = self._gpu_labels(names)
-        out = []
         for line in r.stdout.splitlines() if r.ok else []:
             name, _, rest = line.partition("|")
             state, _, devices = rest.partition("|")
@@ -271,6 +302,16 @@ class Launcher:
                          or (self.config.spec_for(k).backend != "nvidia" and any(d in devices.split() for d in self.config.gpus[k])))
             used += ("cpu",) if "cpu" in labelled else ()
             out.append(ContainerInfo(name, pid, state, used, preset.port if preset else None))
+        return out
+
+    def _command_containers(self) -> list[ContainerInfo]:
+        """The command presets whose server answers now, shown like a running container (name, cards, port)."""
+        out = []
+        for p in self.presets.values():
+            if p.command is None or not self._command_answers(p):
+                continue
+            cards = tuple(sorted({c for k in p.gpus for c in cards_for(k, sorted(self.config.gpus, key=int))}, key=int))
+            out.append(ContainerInfo(self.name_of(p.id), p.id, "running", cards, p.port))
         return out
 
     def _gpu_labels(self, names: list[str]) -> dict[str, str]:
@@ -311,7 +352,7 @@ class Launcher:
                     steps[i - 1].update(status="failed", error=str(e))
                     on_step(i, plan, "failed", str(e))
                     for done in reversed([s for s in steps[:i - 1] if s["status"] == "ok"]):
-                        self.executor.run(["docker", "rm", "-f", done["container"]])
+                        self._remove(done["container"])
                         done["status"] = "rolled_back"
                         on_step(done["step"], plans[done["step"] - 1], "rolled_back", None)
                     raise ProfileLoadFailed(f"step {i}/{len(plans)} ({plan.preset_id} on gpu {plan.gpu}) failed: {e}", steps) from None
@@ -332,8 +373,10 @@ class Launcher:
                 continue
             if plan.cards == ("cpu",) and not plan.cpu_exclusive and not holds_port:
                 continue                                          # this preset shares the cpu with the others
-            self.executor.run(["docker", "rm", "-f", c.name])
+            self._remove(c.name)
             freed.append(c.name)
+        if plan.command is not None:
+            return self._start_command(plan, freed, progress)
         progress("starting the container")
         self.executor.run(["docker", "rm", "-f", plan.container])          # replace our own previous one, if any
         r = self.executor.run(plan.argv, timeout=120)
@@ -359,6 +402,29 @@ class Launcher:
         raise LaunchError(f"{plan.preset_id} {'stopped on its own' if gave_up else 'was not ready after ' + str(self.config.load_timeout_seconds) + 's'} and was removed. "
                           f"Last log lines:\n{(logs.stdout + logs.stderr).strip()}")
 
+    def _start_command(self, plan: LoadPlan, freed: list[str], progress: Callable[[str], None]) -> dict:
+        spec = plan.command
+        if plan.container not in freed and self._command_answers(self.presets[plan.preset_id]):
+            self.executor.run(self._command_argv(spec, spec.stop), timeout=120)      # a copy of itself is already running: replace it, as a container is replaced
+        progress("starting the command")
+        r = self.executor.run(plan.argv, timeout=120)
+        if not r.ok:
+            raise LaunchError(f"could not start {plan.preset_id}: {(r.stderr or r.stdout).strip() or 'exit code ' + str(r.returncode)}")
+        progress("waiting for the server to answer " + spec.health_path)
+        interval = self.config.health_interval_seconds
+        limit = spec.timeout_seconds or self.config.load_timeout_seconds
+        steps = max(1, round(limit / interval)) if interval else 1
+        preset = self.presets[plan.preset_id]
+        for n in range(1, steps + 1):
+            self._sleep(interval)
+            if self._command_answers(preset):
+                return {"ready": True, "preset": plan.preset_id, "gpu": plan.gpu, "port": plan.host_port, "context": 0, "container": plan.container,
+                        "stopped": freed, "command": True, "address": str(self.config.model_address) if self.config.model_address is not None else "all interfaces",
+                        "seconds": round(n * interval, 1)}
+        self.executor.run(self._command_argv(spec, spec.stop), timeout=120)          # never leave a half-started server behind
+        raise LaunchError(f"{plan.preset_id} was not ready after {limit}s and was stopped (GET {spec.health_path} on port {plan.host_port} never answered 200)."
+                          + (f" See its log: {spec.log}" if spec.log else ""))
+
     def _require_known(self, preset_id: str) -> None:
         """A preset the node knows, or a container of its own that outlived it (a model loaded with model_load_start before a restart: its preset lived in memory)."""
         if preset_id in self.presets or any(c.preset == preset_id for c in self.containers()):
@@ -371,6 +437,9 @@ class Launcher:
             raise Busy("another load or stop is in progress")
         try:
             name = self.name_of(preset_id)
+            if self._command_preset_of(name) is not None:
+                self._remove(name)
+                return {"stopped": name}
             r = self.executor.run(["docker", "rm", "-f", name])
             if not r.ok:
                 raise LaunchError(r.stderr.strip() or f"could not stop {name}")
@@ -386,7 +455,7 @@ class Launcher:
             existing = {c.name for c in self.containers()}
             stopped = [n for n in names if n in existing]
             for n in stopped:
-                self.executor.run(["docker", "rm", "-f", n])
+                self._remove(n)
             return {"stopped": stopped, "not_found": [n for n in names if n not in existing]}
         finally:
             self._lock.release()
@@ -394,11 +463,18 @@ class Launcher:
     def stop_all(self) -> list[str]:
         names = []
         for c in self.containers(running_only=True):
-            self.executor.run(["docker", "rm", "-f", c.name])
+            self._remove(c.name)
             names.append(c.name)
         return names
 
     def logs(self, preset_id: str, lines: int = 40) -> dict:
         self._require_known(preset_id)
+        preset = self.presets.get(preset_id)
+        if preset is not None and preset.command is not None:
+            log = preset.command.log
+            if not log:
+                return {"preset": preset_id, "log": "this command preset has no log file set (command.log in its preset file)"}
+            r = self.executor.run(["tail", "-n", str(max(1, min(lines, 500))), log])
+            return {"preset": preset_id, "log": (r.stdout + r.stderr).strip()}
         r = self.executor.run(["docker", "logs", "--tail", str(max(1, min(lines, 500))), self.name_of(preset_id)])
         return {"preset": preset_id, "log": (r.stdout + r.stderr).strip()}

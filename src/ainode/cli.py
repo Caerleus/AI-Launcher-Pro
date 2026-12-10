@@ -273,10 +273,10 @@ def run_doctor(config_path: str, executor: Executor | None = None, check_port: b
                                   else "no GPU configured: this node runs models on the cpu" if cpu_only else "no GPU configured: presets cannot be loaded")))
         checks += _cpu_checks(cfg, presets, Path(proc_root), Path(sys_root))
         checks += _gpu_detect_checks(cfg, Path(sys_root), Path(host_root))
-        no_image = sorted(f"{p.id}:{k}" for p in presets.values() for k in (p.gpus or cfg.gpus) if k in cfg.gpus and _no_image(p, cfg, k))
+        no_image = sorted(f"{p.id}:{k}" for p in presets.values() for k in (p.gpus or cfg.gpus) if k in cfg.gpus and not p.is_command and _no_image(p, cfg, k))
         if no_image:
             checks.append(Check("preset images", "warn", f"no image for the backend of: {', '.join(no_image)} (loading a model there is refused)"))
-        missing = sorted(f"{p.id} ({p.file})" for p in presets.values() if not any((Path(f) / p.file).is_file() for f in p.folders))
+        missing = sorted(f"{p.id} ({p.file})" for p in presets.values() if not p.is_command and not any((Path(f) / p.file).is_file() for f in p.folders))
         checks.append(Check("model files", "warn" if missing else "ok",
                             f"not found: {', '.join(missing)}" if missing else "all present"))
         try:

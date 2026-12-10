@@ -67,7 +67,7 @@ def scan(presets: dict[str, Preset]) -> dict:
     folders = list(dict.fromkeys(f for p in presets.values() for f in p.folders))
     used: dict[tuple[str, str], set[str]] = {}          # (folder, file name) -> presets that use it
     missing = []
-    for p in presets.values():
+    for p in (p for p in presets.values() if not p.is_command):
         home = next((f for f in p.folders if (Path(f) / p.file).is_file()), None)
         if home is None:
             missing.append({"preset": p.id, "file": p.file, "folders": list(p.folders)})

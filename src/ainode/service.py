@@ -11,6 +11,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import socket
 import threading
 import time
@@ -596,7 +597,7 @@ class NodeService:
     def preset_list(self) -> list[dict]:
         """The model presets this node can launch."""
         return [{"id": p.id, "description": p.description, "port": p.port, "context": p.context, "context_max": p.context_limit,
-                 "gpus": sorted(p.gpus) or ["any"]} for p in self.presets.values()]
+                 "gpus": sorted(p.gpus) or ["any"], **({"kind": "command"} if p.is_command else {})} for p in self.presets.values()]
 
     @action(Level.READ)
     def node_models(self) -> dict:
@@ -615,7 +616,7 @@ class NodeService:
         (`used_by`) and `in_preset_folder`. `header_ok: false` with `header_why` means the file is not a GGUF or is damaged. A model split in shards is one entry. `truncated` is true when more
         files exist than the node lists. Read-only: it reads the first part of each file once (the answer is kept in `model_headers_file`) and changes nothing."""
         used: dict[tuple[str, str], set[str]] = {}
-        for p in self.presets.values():
+        for p in (p for p in self.presets.values() if not p.is_command):
             home = next((f for f in p.folders if (Path(f) / p.file).is_file()), None)
             if home is not None:
                 used.setdefault((home, p.file), set()).add(p.id)
@@ -948,6 +949,12 @@ class NodeService:
             raise BadArguments(str(e)) from None
         except LaunchError as e:
             raise ActionFailed(str(e)) from None
+        if plan.command is not None:
+            spec = plan.command
+            return {"preset": plan.preset_id, "gpu": plan.gpu, "kind": "command", "cards": list(plan.cards), "port": plan.host_port, "container": plan.container,
+                    "command": shlex.join(plan.argv), "argv": list(plan.argv), "stop": shlex.join(self.launcher._command_argv(spec, spec.stop)),
+                    "health_path": spec.health_path, "timeout_seconds": spec.timeout_seconds or self.config.load_timeout_seconds, "log": spec.log,
+                    "image_available": True, "image_note": None, "warnings": []}
         result = preview.describe(plan)
         path, source = self.launcher.engine_of(plan.image)
         result["engine"], result["engine_source"] = path or ENGINE_BINARY, source            # config.yaml (engine_paths), registered by the node, or the node's own default
