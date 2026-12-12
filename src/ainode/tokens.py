@@ -6,18 +6,23 @@ only its SHA-256 goes into the config.
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import re
 import secrets
 import stat
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from . import winsys
 from .config import ConfigError, hash_token, load_config
 
+log = logging.getLogger(__name__)
+_WINDOWS = os.name == "nt"                              # tests switch it to exercise the Windows branch on Linux
 DEFAULT_TOKEN_FILE = "token.txt"
 DEFAULT_SHARE_FILE = "share_token.txt"                  # the token a neighbour node presents at this node's own door (model_share)
 _ACTIVE_LINE = re.compile(r"^token_sha256\s*:")        # top-level and not commented out
@@ -67,6 +72,19 @@ def _write_private(path: Path, data: str, exclusive: bool) -> None:
     finally:
         if fd != -1:
             os.close(fd)
+    if _WINDOWS:
+        _restrict_on_windows(path)
+
+
+def _restrict_on_windows(path: Path) -> None:
+    """Windows has no 0600: take the inherited rights away and leave the file to this user and SYSTEM. Best effort: a failure is logged, never fatal."""
+    user = (os.environ.get("USERDOMAIN", "") + "\\" if os.environ.get("USERDOMAIN") else "") + os.environ.get("USERNAME", "")
+    try:
+        r = subprocess.run(winsys.private_file_command(str(path), user), capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            log.warning("could not restrict %s to its owner: %s", path, (r.stderr or r.stdout).strip())
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("could not restrict %s to its owner: %s", path, e)
 
 
 def write_token(config_path: str | Path, token_file: str | Path | None = None, force: bool = False, share: bool = False) -> WriteResult:

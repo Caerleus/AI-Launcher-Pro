@@ -1422,7 +1422,7 @@ class NodeService:
         if not command.strip() or "\x00" in command or len(command) > 8000:
             raise BadArguments("command must be a non-empty line of at most 8000 characters")
         timeout = max(1, min(int(timeout_seconds), 600))
-        argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command] if os.name == "nt" else ["bash", "-c", command]
+        argv = winsys.shell_argv(command) if os.name == "nt" else ["bash", "-c", command]
         started = time.monotonic()
         r = self.executor.run(argv, timeout=timeout)
         seconds = round(time.monotonic() - started, 1)

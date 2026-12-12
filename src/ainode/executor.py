@@ -43,7 +43,7 @@ class SubprocessExecutor:
     def run(self, argv: Sequence[str], timeout: float = 30.0) -> CommandResult:
         argv = check_argv(argv)
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, shell=False, stdin=subprocess.DEVNULL)
+            p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, shell=False, stdin=subprocess.DEVNULL)
         except FileNotFoundError:
             return CommandResult(argv, 127, "", f"command not found: {argv[0]}")
         except subprocess.TimeoutExpired:

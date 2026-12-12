@@ -11,6 +11,7 @@
 #   4. writes config.yaml from config.example.yaml with your -Bind and -Port (only if config.yaml does not exist yet);
 #   5. creates the node token (token.txt, and its hash in config.yaml) if the config has none;
 #   6. if this window is run as administrator: adds a firewall rule for the node port on the Private network only;
+#      then checks the network of -Bind: a Public network blocks the port whatever the rule says (it warns; -SetPrivate switches it to Private);
 #   7. creates a scheduled task that starts the node (the MCP server included) at every log-on of this user,
 #      restarts it if it stops, and starts it now.
 # With -AsService step 7 is a Windows service instead (see below). It never runs as administrator itself: administrator rights are
@@ -29,6 +30,7 @@ param(
     [string] $TaskName = "AI-Launcher-Pro node",
     [string] $ServiceName = "AI-Launcher-Pro",
     [switch] $AsService,
+    [switch] $SetPrivate,                           # also switch this machine's network from Public to Private (the firewall rule below only applies to Private)
     [switch] $Ask,                                  # ask for the address when -Bind is missing (install.bat sets it)
     [switch] $DryRun,
     [switch] $Uninstall
@@ -186,6 +188,19 @@ Invoke-Step "open port $Port on the Private network only" {
     }
     Remove-NetFirewallRule -DisplayName $FirewallName -ErrorAction SilentlyContinue
     New-NetFirewallRule -DisplayName $FirewallName -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Profile Private -Action Allow | Out-Null
+}
+
+# 6b. the rule above is for the Private profile: on a Public network Windows drops the packets (curl from another PC just times out)
+Invoke-Step "check the network profile of $Bind is Private" {
+    try {
+        $index = (Get-NetIPAddress -IPAddress $Bind -ErrorAction Stop).InterfaceIndex
+        $net = Get-NetConnectionProfile -InterfaceIndex $index -ErrorAction Stop
+    } catch { Write-Note "could not read the network profile of $Bind: check by hand with  Get-NetConnectionProfile"; return }
+    if ($net.NetworkCategory -eq "Private") { Write-Note "network '$($net.Name)' ($($net.InterfaceAlias)) is Private: ok"; return }
+    $fix = "Set-NetConnectionProfile -InterfaceIndex $index -NetworkCategory Private"
+    if ($SetPrivate -and (Test-Admin)) { Invoke-Expression $fix; Write-Note "network '$($net.Name)' set to Private"; return }
+    Write-Note "WARNING: network '$($net.Name)' ($($net.InterfaceAlias)) is $($net.NetworkCategory): other PCs cannot reach the node (the rule is for Private, and Windows may also hold Block rules for python.exe on Public)."
+    Write-Note "As administrator run:  $fix    (or run this installer again with -SetPrivate)"
 }
 
 # 7a. Windows service (with -AsService): starts at boot, runs as the system account

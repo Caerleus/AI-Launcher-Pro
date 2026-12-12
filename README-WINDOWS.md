@@ -1,7 +1,7 @@
 # AI-Launcher-Pro on Windows (ALPHA)
 
 Status: **alpha.** Run on one real Windows 10 machine (two RDNA2 cards): the installer, the node as a Windows service that comes back after a reboot,
-the read tools (CPU, memory, GPUs, network, processes, ports) and shutdown with cancel work. Loading models on Windows is not done yet. The online install
+the read tools (CPU, memory, GPUs, network, processes, ports) and shutdown with cancel work. The shell (`shell_run`, PowerShell) is there; loading models on Windows is not done yet. The online install
 from a git clone and `install.bat` are written and tested on Linux only.
 
 ## What works, and what does not (today)
@@ -10,7 +10,7 @@ from a git clone and `install.bat` are written and tested on Linux only.
 |---|---|
 | Install, offline, from the zip (`install.ps1`) | **works** (checked on a real PC). From a git clone it installs from PyPI; `install.bat` is the double-click version (both not yet run on Windows) |
 | Node service (MCP `/mcp`, REST `/api`, health `/health`, web `/ui`) | by default starts at log-on through a scheduled task; restarts on failure. With `-AsService` (PowerShell as administrator) it is a real Windows service instead: starts at boot, before anyone logs on (**checked**: it came back by itself after a reboot) |
-| Token and config | created by the installer; the token file has **no ACL yet** (it is not protected like on Linux) |
+| Token and config | created by the installer; the token file is restricted to your user and SYSTEM (`icacls`, best effort) |
 | Firewall, Private network only | created by the installer when run as administrator |
 | Hardware reading (CPU, memory, disks, uptime, network, GPUs, processes, listening ports) | read through PowerShell (CIM and NetAdapter): **written, to be checked on the real machine**. Temperatures, fans, throttling and GPU load/temperature are not available on Windows yet |
 | Loading and stopping models | **not done**: the model runner is Docker. The native runner (`llama-server.exe` with Vulkan for the RDNA2 cards) is the next step |
@@ -26,15 +26,71 @@ from a git clone and `install.bat` are written and tested on Linux only.
    **By hand**, in PowerShell as administrator (to also open the firewall port; add `-AsService` for the service):
    `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Bind 172.16.2.20`
    Use the private IPv4 address of this machine. `-DryRun` prints the steps without doing them.
+   The installer also checks that the network of this address is **Private**: Windows drops the packets on a Public network and a `curl` from another PC only times out. If it warns, run `Set-NetConnectionProfile -InterfaceIndex <n> -NetworkCategory Private` as administrator (the warning prints it), or add `-SetPrivate` to the installer.
 4. Check from another machine on the same network: `http://172.16.2.20:8700/health` should answer `{"status": "alive", ...}`.
 
 **From a git clone** (no zip): the same `install.bat` / `install.ps1` work. A clone has no `wheels` folder, so the installer downloads the package and its dependencies from PyPI: the machine needs internet for that step. The zip needs none.
 
 To remove: `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Uninstall`.
 
+## A Windows test box (run and try Windows programs from a chat)
+
+The goal: a Windows 10/11 machine on the network where an AI can start programs, read their output and try software built for Windows.
+
+- **Install in the user mode, not as a service.** `install.bat` installs the service (it runs as the system account, in session 0: it cannot open windows on the desktop). For a test box use the scheduled task, which runs as **your user in your session**, so a program started by `shell_run` runs as you and can show a window. In PowerShell as administrator (the firewall rule needs it), from the unzipped folder:
+  `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Bind <ip of this machine>`
+  The node starts at every log-on of this user. For a box that restarts alone, set automatic log-on (use `netplwiz`).
+- **Turn the shell on, on the machine** (an AI cannot do it): in PowerShell
+  `& "$env:LOCALAPPDATA\AI-Launcher-Pro\venv\Scripts\ainode.exe" shell --enable --config "$env:LOCALAPPDATA\AI-Launcher-Pro\config.yaml"`
+  It shows the risks and asks you to type `ACCETTO`; add `--until` to give it an end time. Then restart the node (see "Restart the node cleanly" below: stopping the task alone may leave the old process on the port). Turn it off with `ainode shell --disable`, or with `shell_off` from the chat.
+- `shell_run` runs one PowerShell line (UTF-8, no terminal, default 60 s, at most 600). For a program that runs longer start it in the background (`Start-Process`) and read its log later. The whole line goes to the audit log.
+- **Security:** with the shell on, anyone who holds the token can run any command as your user. Keep the node on the private network (the installer's firewall rule is Private only). The token file is now restricted to your user and SYSTEM (`icacls`).
+- Loading models is still not done on Windows (see the table): the test box is for running programs, not for LLMs.
+
+## First install on a real box: what went wrong, and the fix
+
+Collected on the first test box (Windows 10 Pro, one Ethernet card, 12 Dec 2026).
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `winget` is not found | old Windows 10 without App Installer | install Python 3.12 from python.org (tick *Add python.exe to PATH*) |
+| `python` / `py -3.12` not found right after installing it | the open PowerShell has the old PATH | close PowerShell and open a new one |
+| The node listens but another PC gets only a **timeout** (not "refused") | the network is **Public**: the firewall rule is Private only, and Windows may add `python.exe` Block rules for Public | as administrator: `Set-NetConnectionProfile -InterfaceAlias "Ethernet" -NetworkCategory Private` (or `install.ps1 -SetPrivate`). Windows can put it back to Public after a reboot or a change of the network card: check it again |
+| `ping` gets no answer | Windows drops ICMP echo by default | not a fault: test with `curl -m 5 http://<ip>:8700/health` |
+| Even `curl` on the box itself times out, but the port is in `Listen` | the node froze. Typical cause: it was started from a console window and a click inside the window (QuickEdit) pauses the program until Enter | never start the node from a console. Kill the process on the port and start the scheduled task, see below |
+| Same freeze after changing IP, DHCP or IPv6 on the card | the socket was bound to an address that Windows removed and put back | restart the node, see below |
+| `Stop-ScheduledTask` did not free port 8700 | it stops the task, not always the Python process | kill the process that owns the port |
+| `node_info` shows the name `node-1` | default name | change the first `name:` line of `%LOCALAPPDATA%\AI-Launcher-Pro\config.yaml`, then restart the node |
+
+**Restart the node cleanly** (PowerShell as administrator):
+
+```
+$p = (Get-NetTCPConnection -LocalPort 8700 -State Listen -ErrorAction SilentlyContinue).OwningProcess
+if ($p) { Stop-Process -Id $p -Force }
+Start-Sleep 2
+Start-ScheduledTask "AI-Launcher-Pro node"
+Start-Sleep 8
+curl.exe -m 5 http://<ip of this machine>:8700/health
+```
+
+**Fixed IPv4 and no IPv6** (a test box should keep its address). Keep the values the router gave: read them first with `Get-NetIPConfiguration`. Example for `192.168.129.112/23`, gateway `192.168.128.1`:
+
+```
+netsh interface ip set address name="Ethernet" source=static addr=192.168.129.112 mask=255.255.254.0 gateway=192.168.128.1 gwmetric=1
+Set-DnsClientServerAddress -InterfaceAlias "Ethernet" -ServerAddresses 1.1.1.1,192.168.128.1
+Disable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6
+```
+
+- Run it from a script started with `Start-Process` if you are connected through the node: the connection drops for a moment.
+- After it, set the network to Private again and restart the node (both tables above).
+- With IPv6 off the router's DNS answered "non-existent domain" for some names: a public DNS first and the router second fixed it.
+- Also reserve the address in the router (DHCP reservation on the MAC) so no other device takes it.
+
+**The shell expires.** With `--until 4h` it turns itself off. `node_info.shell.minutes_left` says how long is left. An AI cannot turn it on again: the owner runs `ainode shell --enable` on the machine.
+
 ## Notes
 
-- The node runs as your normal user, never as administrator.
+- The node runs as your normal user, never as administrator. If that user is itself an administrator (as on the first test box), `shell_run` has administrator rights: give the AI a work folder (for example `C:\win-box-prove`) and keep it there.
 - The installer does not download anything: the wheels are in the zip.
 - The RDNA2 cards need the Vulkan build of llama.cpp for Windows, which is not yet installed or checked by the node.
 
@@ -43,7 +99,9 @@ To remove: `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Unin
 - `node_url` must be filled in by hand with the machine's address, for example `http://172.16.1.15:8700/mcp`. A typo (`172.16.2.15` instead of `172.16.1.15`) gives only a 10-second timeout in `mcp-server-ai-win-node.log`.
 - `node_token`: copy it on the Windows machine with `Get-Content "$env:LOCALAPPDATA\AI-Launcher-Pro\token.txt" | Set-Clipboard` and paste it without pressing Enter, then Tab.
 - After changing the settings, quit Claude Desktop (Ctrl+Q) and open it again.
-- 401 in the log means the token is wrong; a timeout means the address (or the firewall) is wrong.
+- 401 in the log means the token is wrong; a timeout means the address (or the firewall) is wrong, or the node is frozen (see the table above).
+- On Linux the same can be done with a `mcpServers` entry that runs `npx -y mcp-remote <url> --allow-http --header Authorization:${AUTH_HEADER}` with `AUTH_HEADER=Bearer <token>` in its `env`. `mcp-remote` needs Node.js 20 or newer. In the log, `Request timed out` after `Connecting to remote server` with no 401 means the packets never arrive.
+- Remote nodes show up in Claude Desktop as deferred tools: they appear after a tool search for the node name, not in the plain tool list.
 
 ## Running as a Windows service (`-AsService`)
 

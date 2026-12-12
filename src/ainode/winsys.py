@@ -26,6 +26,21 @@ SUSPEND_SCRIPT = ("Add-Type -AssemblyName System.Windows.Forms; "
                   "[System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)")
 SUSPEND_COMMAND = [*POWERSHELL, SUSPEND_SCRIPT]
 
+# shell_run on Windows: UTF-8 in and out (console code page 65001), so accents and tool output are not garbled
+SHELL_HEAD = "chcp 65001 > $null; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; "
+ICACLS = "icacls.exe"
+
+
+def shell_argv(command: str) -> list[str]:
+    """The argument list that runs one shell_run line in PowerShell."""
+    return [*POWERSHELL, SHELL_HEAD + command]
+
+
+def private_file_command(path: str, user: str) -> list[str]:
+    """icacls line that leaves a file to its owner and the system only: no inherited rights, full control for `user` and SYSTEM (the service runs as SYSTEM)."""
+    return [ICACLS, path, "/inheritance:r", "/grant:r", f"{user}:(F)", "SYSTEM:(F)"]
+
+
 _HEAD = "$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
 _TAIL = " | ConvertTo-Json -Depth 5 -Compress"
 
