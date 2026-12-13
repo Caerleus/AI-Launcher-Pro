@@ -47,6 +47,16 @@ The goal: a Windows 10/11 machine on the network where an AI can start programs,
 - **Security:** with the shell on, anyone who holds the token can run any command as your user. Keep the node on the private network (the installer's firewall rule is Private only). The token file is now restricted to your user and SYSTEM (`icacls`).
 - Loading models is still not done on Windows (see the table): the test box is for running programs, not for LLMs.
 
+## Updating the node
+
+The node does not update by itself, on purpose: code that runs with the shell on is not downloaded behind your back. You ask for it:
+
+- **From the page:** when GitHub has a newer commit, an **Update node…** button appears in the header (needs `ui_control: true` and a trusted browser). It asks first; the node stops and starts again in about a minute. `config.yaml` and the token are kept.
+- **From PowerShell:** `& "$env:LOCALAPPDATA\AI-Launcher-Pro\venv\Scripts\ainode.exe" update --config "$env:LOCALAPPDATA\AI-Launcher-Pro\config.yaml"` shows what is installed and what is new; add `--apply` to install it.
+- Which repo and branch: `update_repo` (default `Caerleus/AI-Launcher-Pro`) and `update_branch` (default `main`) in `config.yaml`.
+- The commit the node was installed from is written next to `config.yaml`, in `.installed_commit`, after a successful update. A box installed from a zip has none yet: the first update writes it.
+- It runs the same `install.ps1` as the first install (as the same user, with `-AsService` if the service exists). The log is printed by the command and shown by the page.
+
 ## First install on a real box: what went wrong, and the fix
 
 Collected on the first test box (Windows 10 Pro, one Ethernet card, 12 Dec 2026).

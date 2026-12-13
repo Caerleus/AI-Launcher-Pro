@@ -47,6 +47,9 @@ gpus:
 # adhoc_fit_margin_mb: 1024      # video memory (MiB) the fit leaves free on every card
 # adhoc_cache_ram_mb: 0          # the prompt cache in RAM (--cache-ram, MiB) a model loaded from the node gets when none is asked for: 0 = off. A ceiling, not a reservation
 # adhoc_cache_ram_choices_mb: [0, 2048, 8192, 16384]   # the sizes the page offers for it
+# update_repo: Caerleus/AI-Launcher-Pro   # the GitHub repo `ainode update` and the page's Update button read
+# update_branch: main            # the branch whose newest commit counts as the update (the node never updates by itself: you ask)
+# update_check_seconds: 600      # how long the answer of the GitHub check is kept
 # engine_rescan_retry_seconds: 600  # after a failed look inside an engine image, wait this long before running the image again to look (0 = every time)
 # adhoc_cache_type: q8_0     # the KV cache type (--cache-type-k and --cache-type-v) it uses: f16, q8_0, q4_0 ...
 # cpu_threads: 4             # --threads for models on the cpu (preset gpu: "cpu"); default: physical cores - 1, never more than the cores

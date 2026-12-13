@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import errno
 import importlib
+import os
 import secrets
 import socket
 import sys
@@ -430,6 +431,27 @@ def _shell_command(a) -> int:
     return 0
 
 
+def _update_command(a) -> int:
+    from . import update
+    from .executor import SubprocessExecutor
+    try:
+        cfg = load_config(a.config)
+        ex = SubprocessExecutor()
+        state = update.check(cfg, ex, fresh=True)
+        print(f"{state['repo']}@{state['branch']}: installed {(state['installed'] or 'unknown')[:7]}, latest {(state['latest'] or 'unknown')[:7]}"
+              + (" (update available)" if state["update_available"] else " (up to date)" if state["update_available"] is False else ""))
+        if state["error"]:
+            print(f"note: {state['error']}")
+        if not a.apply:
+            return 0 if state["latest"] else 1
+        r = update.apply(cfg, ex, windows=os.name == "nt")
+        print(r["note"])
+        return 0
+    except (update.UpdateError, ConfigError) as e:
+        print(f"ainode: {e}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ainode", description="AI-Launcher-Pro node daemon")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -440,6 +462,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--token-file", help="token file to check (default: token.txt next to the config)")
             p.add_argument("--prove-sudo", action="store_true", help="also make the real shutdown call (one minute) and cancel it at once, to prove the sudoers rule; not made if a shutdown is planned")
             p.add_argument("--no-port-check", action="store_true", help="do not test whether the listen port is free (use it while the node itself is running)")
+    up = sub.add_parser("update", help="check GitHub for a newer commit (update_repo / update_branch in config.yaml); with --apply install it. Only when you run it: the node never updates itself")
+    up.add_argument("--config", default="config.yaml")
+    up.add_argument("--apply", action="store_true", help="install the newest commit (Windows: the node stops and starts again in about a minute; config and token are kept)")
     gp = sub.add_parser("gpus", help="list the GPUs this machine has (PCI vendor and device) and print a gpus: block to paste into config.yaml; changes nothing")
     gp.add_argument("--config", default="config.yaml", help="used only to say which of them are already configured")
     hw = sub.add_parser("hardware", help="look at the GPUs again and write them into config.yaml (a block between the hardware markers; the rest is kept, a backup is made); without --write it only shows what it would do")
@@ -491,6 +516,8 @@ def main(argv: list[str] | None = None) -> int:
         t = secrets.token_urlsafe(32)
         print(f"token (keep it, it is not stored): {t}\n{'share_token_sha256' if a.share else 'token_sha256'}: {hash_token(t)}")
         return 0
+    if a.command == "update":
+        return _update_command(a)
     if a.command == "shell":
         if a.until and not a.enable:
             print("ainode: --until goes with --enable", file=sys.stderr)

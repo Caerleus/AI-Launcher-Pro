@@ -27,7 +27,7 @@ SHARE_PREFIX = "/share/"
 # What a trusted browser's page may DO, when the owner turned `ui_control` on: load and stop models, keep the node's profiles (save, set aside), run the speed test,
 # power the node, and find or forget an image's engine. Nothing else (no recipe, no shell). The same permission levels still apply.
 UI_ACTIONS = ("preset_load_start", "model_load_start", "preset_stop", "profile_load_start", "profile_stop", "profile_save", "profile_trash", "node_benchmark_start",
-              "node_shutdown", "node_shutdown_cancel", "node_suspend", "node_wake", "image_engine_register", "image_engine_forget", "hardware_update", "shell_off", "shell_on", "model_checksum", "recipe_plan", "recipe_apply", "network_checks_set")
+              "node_shutdown", "node_shutdown_cancel", "node_suspend", "node_wake", "image_engine_register", "image_engine_forget", "hardware_update", "shell_off", "shell_on", "model_checksum", "recipe_plan", "recipe_apply", "network_checks_set", "update_apply")
 
 
 class GuardMiddleware:
@@ -263,8 +263,8 @@ def build_app(service: NodeService):
             return JSONResponse({"error": "send {\"action\": ..., \"args\": {...}}"}, status_code=400)
         if body["action"] not in UI_ACTIONS:
             return JSONResponse({"error": f"the page may only: {', '.join(UI_ACTIONS)}"}, status_code=403)
-        if body["action"] == "shell_on" and "ainode_browser" not in request.scope:
-            return JSONResponse({"error": "turning shell access on needs a browser the owner registered (ainode devices): a token alone is not enough"}, status_code=403)
+        if body["action"] in ("shell_on", "update_apply") and "ainode_browser" not in request.scope:
+            return JSONResponse({"error": "this needs a browser the owner registered (ainode devices): a token alone is not enough"}, status_code=403)
         client = request.client.host if request.client else None
         try:
             result = await anyio.to_thread.run_sync(functools.partial(service.dispatch, body["action"], body.get("args", {}), "ui", client))

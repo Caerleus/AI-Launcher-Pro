@@ -133,6 +133,7 @@
     <span class="meta" id="meta"></span>
     <button id="shellHdr" class="hbtn" type="button" style="margin-left:auto"><span class="ghost" aria-hidden="true">Turn off shell access</span><span id="shellHdrLabel">Turn on shell access…</span></button>
     <button id="benchOpen" class="hbtn" type="button"><span class="ghost" aria-hidden="true">Turn off shell access</span><span>Benchmark</span></button>
+    <button id="updHdr" class="hbtn" type="button" hidden><span class="ghost" aria-hidden="true">Turn off shell access</span><span>Update node…</span></button>
     <button id="theme" class="hbtn" type="button" aria-label="Colour theme"><span class="ghost" aria-hidden="true">Turn off shell access</span><span id="themeLabel">Theme: auto</span></button>
   </header>
   <div id="banner"></div>
@@ -794,6 +795,22 @@ function showShell(info) {
   $("shellHdr").disabled = !may;
   $("shellHdrLabel").textContent = s.state === "on" ? "Turn off shell access" : "Turn on shell access…";
 }
+// the header's Update button: shown only when GitHub has a newer commit than the one this node runs; it asks first, and the node does nothing by itself
+let UPD = { u: null };
+function showUpdate(u, info) {
+  const may = !!(info.ui_control && info.mode === "operational"), on = !!(u && u.update_available && u.latest);
+  UPD = { u };
+  $("updHdr").hidden = !on; $("updHdr").disabled = !may;
+  $("updHdr").title = on ? "Newest commit " + u.latest.slice(0, 7) + (u.installed ? "; this node runs " + u.installed.slice(0, 7) : "") + (may ? "" : ". Updating from this page needs ui_control: true in config.yaml.") : "";
+}
+$("updHdr").addEventListener("click", async () => {
+  const u = UPD.u;
+  if (!u || !u.latest || CTL.working || !confirm("Update this node to " + u.latest.slice(0, 7) + "? On Windows it stops and starts again in about a minute, so this page is unreachable for that time. Its settings and token are kept.")) return;
+  CTL.working = true; ctlNote("Update node...", false, "powerMsg");
+  try { const r = await ctlAct("update_apply", {}); ctlNote(r.note || "Update started.", false, "powerMsg"); }
+  catch (e) { ctlNote("Update node failed: " + e.message, true, "powerMsg"); }
+  finally { CTL.working = false; }
+});
 function shellOpen(s) {
   $("shellRisks").textContent = s.risks || "";
   $("shellWord").value = ""; $("shellUntil").value = ""; $("shellDlgMsg").textContent = "";
@@ -1230,6 +1247,7 @@ async function refresh() {
     CTL.may = !!(info.ui_control && info.mode === "operational");
     $("setLan").disabled = $("setInternet").disabled = !CTL.may;
     safe("recipe_list").then(showRecipes).catch(() => {});
+    safe("update_check").then(u => showUpdate(u, info)).catch(() => {});
     showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showChooser(info, engines); showInference(inf); showCurves(); showNetwork(net); showPcie(pcie); showFans(fans);
     $("procs").textContent = procs.__error ? "Could not read: " + procs.__error : procs.output;
     $("audit").textContent = audit.__error ? "Could not read: " + audit.__error : audit.slice().reverse().map(a => a.ts + "  " + a.source + "  " + a.action + (a.ok ? "" : "  FAILED")).join("\n");

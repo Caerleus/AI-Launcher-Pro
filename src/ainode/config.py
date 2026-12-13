@@ -128,7 +128,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -390,6 +390,9 @@ class NodeConfig:
     adhoc_fit_min_context: int = 32768           # when the context is 0 the engine fits it to memory but never below this many tokens (--fit-ctx): it gives up context before it moves layers to the CPU
     adhoc_fit_margin_mb: int = 1024              # video memory the fit leaves free on every card, in MiB (--fit-target)
     adhoc_cache_ram_mb: int = 0                  # the prompt cache in RAM (--cache-ram, MiB) a model loaded from the node gets when none is asked for: 0 = off. A ceiling: it holds what was filled, up to this
+    update_repo: str = "Caerleus/AI-Launcher-Pro"   # the GitHub repo `ainode update` and the page's Update button read (owner/name)
+    update_branch: str = "main"                  # the branch whose newest commit counts as the update
+    update_check_seconds: int = 600              # how long the answer of the GitHub check is kept (the page asks again after this)
     adhoc_cache_ram_choices_mb: tuple[int, ...] = (0, 2048, 8192, 16384)   # the sizes the page offers for it (0 = off)
     engine_rescan_retry_seconds: int = 600       # after a failed look inside an engine image, how long before the node runs that image again to look
     model_folders: tuple[str, ...] = ()          # more folders for model_search to look in, besides the ones the presets list (absolute paths)
@@ -692,6 +695,15 @@ def load_config(path: str | Path) -> NodeConfig:
     adhoc_fit_margin = raw.get("adhoc_fit_margin_mb", 1024)
     if isinstance(adhoc_fit_margin, bool) or not isinstance(adhoc_fit_margin, int) or not 0 <= adhoc_fit_margin <= 16384:
         raise ConfigError("adhoc_fit_margin_mb must be a whole number of MiB between 0 and 16384 (default 1024)")
+    update_repo = raw.get("update_repo", "Caerleus/AI-Launcher-Pro")
+    if not isinstance(update_repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", update_repo):
+        raise ConfigError("update_repo must be a GitHub repo as owner/name")
+    update_branch = raw.get("update_branch", "main")
+    if not isinstance(update_branch, str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", update_branch):
+        raise ConfigError("update_branch must be a branch name")
+    update_check = raw.get("update_check_seconds", 600)
+    if isinstance(update_check, bool) or not isinstance(update_check, int) or not 30 <= update_check <= 86400:
+        raise ConfigError("update_check_seconds must be a whole number of seconds between 30 and 86400 (default 600)")
     cache_ram = raw.get("adhoc_cache_ram_mb", 0)
     if isinstance(cache_ram, bool) or not isinstance(cache_ram, int) or not 0 <= cache_ram <= 1_048_576:
         raise ConfigError("adhoc_cache_ram_mb must be a whole number of MiB between 0 (off) and 1048576")
@@ -874,6 +886,9 @@ def load_config(path: str | Path) -> NodeConfig:
         adhoc_fit_margin_mb=adhoc_fit_margin,
         engine_rescan_retry_seconds=rescan_retry,
         adhoc_cache_ram_mb=cache_ram,
+        update_repo=update_repo,
+        update_branch=update_branch,
+        update_check_seconds=update_check,
         adhoc_cache_ram_choices_mb=tuple(dict.fromkeys(cache_ram_choices)),
         model_folders=tuple(dict.fromkeys(f.rstrip("/") or "/" for f in model_folders)),
         model_search_depth=search_depth,

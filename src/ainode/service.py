@@ -22,7 +22,7 @@ from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, fansmon, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
 from .audit import AuditLog
-from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod
+from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
 from .jobs import JobFailed, JobManager, UnknownJob
@@ -1112,6 +1112,23 @@ class NodeService:
             raise BadArguments(str(e)) from None
         self.network.poke()
         return {"checks": checks}
+
+    @action(Level.READ)
+    def update_check(self) -> dict:
+        """Is there a newer commit on the node's GitHub branch (`update_repo`, `update_branch` in config.yaml)? Gives `installed`, `latest` and `update_available`
+        (None when it could not be told; `error` says why). Asks GitHub at most every `update_check_seconds`; changes nothing."""
+        return update_mod.check(self.config, self.executor)
+
+    @action(Level.PRESET)
+    def update_apply(self) -> dict:
+        """Install the newest commit, from the node's page only (a trusted browser, `ui_control: true`): an AI cannot start it. On Windows the node stops and starts again
+        in about a minute (config.yaml and the token are kept); on a git checkout it pulls and the owner restarts the service. The same as `ainode update --apply`."""
+        if getattr(self._local, "source", None) != "ui":
+            raise PermissionDenied("updating is started from the node's page (a trusted browser) or with `ainode update --apply` on the machine: an AI cannot start it")
+        try:
+            return update_mod.apply(self.config, self.executor, windows=os.name == "nt")
+        except update_mod.UpdateError as e:
+            raise ActionFailed(str(e)) from None
 
     @action(Level.PRESET)
     def shell_off(self) -> dict:
