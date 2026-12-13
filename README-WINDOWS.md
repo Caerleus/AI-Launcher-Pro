@@ -123,6 +123,8 @@ Disable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6
 - Test in a console, without installing anything: `python scripts\ainode_service.py --console %LOCALAPPDATA%\AI-Launcher-Pro\config.yaml`.
 - Stop or start it: `Stop-Service AI-Launcher-Pro` / `Start-Service AI-Launcher-Pro`. Remove it: `install.ps1 -Uninstall` (as administrator) or `sc.exe delete AI-Launcher-Pro`.
 - Because it runs as the system account, `node_shutdown` (and `node_suspend`, if you turned it on) work with no one logged on.
+- **After a boot, wait 2-3 minutes.** The delayed start means the node answers about two minutes after Windows has started (checked: boot at 12:44:16, node listening at 12:46:28, nobody logged on). Logging on does not speed it up and is not needed.
+- **`shell_run` runs as the system account**, not as you: `%LOCALAPPDATA%` points to the system profile, so use full paths (`C:\Users\<you>\AppData\Local\AI-Launcher-Pro`) and a work folder of your own, and a program started that way cannot show a window on your desktop. For trying Windows programs as a normal user, use the scheduled-task mode (see "A Windows test box").
 
 ## Warning: sleep (`node_suspend`) is off by default
 
