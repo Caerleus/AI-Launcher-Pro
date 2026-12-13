@@ -47,3 +47,17 @@ def test_installer_warns_about_a_public_network_and_can_switch_it():
     assert "[switch] $SetPrivate" in text
     assert "Get-NetConnectionProfile -InterfaceIndex" in text and "Set-NetConnectionProfile -InterfaceIndex" in text
     assert text.index("6b.") > text.index("# 6. firewall") and text.index("6b.") < text.index("# 7a.")
+
+
+def test_installer_has_no_variable_followed_by_a_colon_in_a_string():
+    """PowerShell reads "$Name:" as a scope-qualified variable and refuses to parse the script: use "${Name}:"."""
+    import re
+    from pathlib import Path
+
+    scripts = Path(__file__).resolve().parent.parent / "scripts"
+    bad = []
+    for path in scripts.glob("*.ps1"):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            for match in re.finditer(r'\$([A-Za-z_]\w*):(?![A-Za-z_])', line):
+                bad.append(f"{path.name}:{number}: {match.group(0)}")
+    assert not bad, "write ${Name}: instead of $Name: -> " + "; ".join(bad)

@@ -195,7 +195,7 @@ Invoke-Step "check the network profile of $Bind is Private" {
     try {
         $index = (Get-NetIPAddress -IPAddress $Bind -ErrorAction Stop).InterfaceIndex
         $net = Get-NetConnectionProfile -InterfaceIndex $index -ErrorAction Stop
-    } catch { Write-Note "could not read the network profile of $Bind: check by hand with  Get-NetConnectionProfile"; return }
+    } catch { Write-Note "could not read the network profile of ${Bind}: check by hand with  Get-NetConnectionProfile"; return }
     if ($net.NetworkCategory -eq "Private") { Write-Note "network '$($net.Name)' ($($net.InterfaceAlias)) is Private: ok"; return }
     $fix = "Set-NetConnectionProfile -InterfaceIndex $index -NetworkCategory Private"
     if ($SetPrivate -and (Test-Admin)) { Invoke-Expression $fix; Write-Note "network '$($net.Name)' set to Private"; return }
