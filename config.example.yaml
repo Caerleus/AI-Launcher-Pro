@@ -50,6 +50,10 @@ gpus:
 # update_repo: Caerleus/AI-Launcher-Pro   # the GitHub repo `ainode update` and the page's Update button read
 # update_branch: main            # the branch whose newest commit counts as the update (the node never updates by itself: you ask)
 # update_check_seconds: 600      # how long the answer of the GitHub check is kept
+# log_file: node.log             # a rotating log (1 MB x 3) next to this file; default node.log on Windows (the scheduled task has no console), empty elsewhere (the console / journal has it)
+# watchdog_seconds: 60           # the node asks its own /health this often from another thread (0 = off)
+# watchdog_failures: 3           # misses in a row that count as stuck: the stack of every thread is written to the log file
+# watchdog_exit: false           # true: a stuck node also ends its process, so the scheduled task starts a new one
 # engine_rescan_retry_seconds: 600  # after a failed look inside an engine image, wait this long before running the image again to look (0 = every time)
 # adhoc_cache_type: q8_0     # the KV cache type (--cache-type-k and --cache-type-v) it uses: f16, q8_0, q4_0 ...
 # cpu_threads: 4             # --threads for models on the cpu (preset gpu: "cpu"); default: physical cores - 1, never more than the cores

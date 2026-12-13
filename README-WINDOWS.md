@@ -98,6 +98,8 @@ Disable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6
 
 **The shell expires.** With `--until 4h` it turns itself off. `node_info.shell.minutes_left` says how long is left. An AI cannot turn it on again: the owner runs `ainode shell --enable` on the machine.
 
+**A node that stops answering.** The scheduled task has no console, so the node writes `node.log` next to `config.yaml` (1 MB, 3 files; `log_file` in the config). Every `watchdog_seconds` (60) it also asks its own `/health` from another thread. After `watchdog_failures` (3) misses in a row it writes the stack of every thread to `node.log`: that shows where it is stuck. With `watchdog_exit: true` it then ends the process and the scheduled task starts a new one (the task restarts a process that ends with an error). The task waits 30 s after log-on before it starts the node (`install.ps1 -StartDelay`, 0 = none).
+
 ## Notes
 
 - The node runs as your normal user, never as administrator. If that user is itself an administrator (as on the first test box), `shell_run` has administrator rights: give the AI a work folder (for example `C:\win-box-prove`) and keep it there.

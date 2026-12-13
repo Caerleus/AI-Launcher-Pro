@@ -367,6 +367,10 @@ def uvicorn_options(cfg) -> dict:
     options = {"host": str(cfg.bind), "port": cfg.port, "log_level": "info"}
     if cfg.tls:
         options.update(ssl_certfile=str(cfg.tls_cert), ssl_keyfile=str(cfg.tls_key))
+    if cfg.log_file:
+        from uvicorn.config import LOGGING_CONFIG
+        from .watchdog import log_config
+        options["log_config"] = log_config(LOGGING_CONFIG, cfg.log_file)
     return options
 
 
@@ -394,6 +398,10 @@ def _serve(config_path: str) -> int:
         from .history import Sampler
         Sampler(service.sample, service.history).start()                 # curves for the web page, in memory only
     service.network.start()                                              # one slow reading every 15 minutes by default
+    if cfg.watchdog_seconds:
+        from .watchdog import Watchdog, probe_url
+        Watchdog(probe_url(str(cfg.bind), cfg.port, cfg.tls), cfg.watchdog_seconds, cfg.watchdog_failures, cfg.watchdog_exit,
+                 dump_path=cfg.log_file).start()
     uvicorn.run(build_app(service), **uvicorn_options(cfg))
     return 0
 

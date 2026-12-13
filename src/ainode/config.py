@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import ipaddress
 import re
+import sys
 from datetime import datetime
 from dataclasses import dataclass, field
 from enum import Enum
@@ -128,7 +129,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -393,6 +394,10 @@ class NodeConfig:
     update_repo: str = "Caerleus/AI-Launcher-Pro"   # the GitHub repo `ainode update` and the page's Update button read (owner/name)
     update_branch: str = "main"                  # the branch whose newest commit counts as the update
     update_check_seconds: int = 600              # how long the answer of the GitHub check is kept (the page asks again after this)
+    log_file: Path | None = None                 # a rotating log next to config.yaml (node.log on Windows, where the scheduled task has no console); None = the console / journal only
+    watchdog_seconds: int = 60                   # the node asks its own /health this often from another thread; 0 = off
+    watchdog_failures: int = 3                   # misses in a row that count as "stuck": the stack of every thread goes to the log
+    watchdog_exit: bool = False                  # true: a stuck node also ends its process, so the scheduled task / service starts a new one
     adhoc_cache_ram_choices_mb: tuple[int, ...] = (0, 2048, 8192, 16384)   # the sizes the page offers for it (0 = off)
     engine_rescan_retry_seconds: int = 600       # after a failed look inside an engine image, how long before the node runs that image again to look
     model_folders: tuple[str, ...] = ()          # more folders for model_search to look in, besides the ones the presets list (absolute paths)
@@ -704,6 +709,18 @@ def load_config(path: str | Path) -> NodeConfig:
     update_check = raw.get("update_check_seconds", 600)
     if isinstance(update_check, bool) or not isinstance(update_check, int) or not 30 <= update_check <= 86400:
         raise ConfigError("update_check_seconds must be a whole number of seconds between 30 and 86400 (default 600)")
+    log_name = raw.get("log_file", "node.log" if sys.platform == "win32" else "")
+    if not isinstance(log_name, str) or any(c in log_name for c in "/\\") or log_name in (".", ".."):
+        raise ConfigError("log_file must be a file name (node.log on Windows by default), or empty for no log file")
+    watchdog_seconds = raw.get("watchdog_seconds", 60)
+    if isinstance(watchdog_seconds, bool) or not isinstance(watchdog_seconds, int) or not (watchdog_seconds == 0 or 5 <= watchdog_seconds <= 3600):
+        raise ConfigError("watchdog_seconds must be 0 (off) or a whole number of seconds between 5 and 3600 (default 60)")
+    watchdog_failures = raw.get("watchdog_failures", 3)
+    if isinstance(watchdog_failures, bool) or not isinstance(watchdog_failures, int) or not 1 <= watchdog_failures <= 20:
+        raise ConfigError("watchdog_failures must be a whole number between 1 and 20 (default 3)")
+    watchdog_exit = raw.get("watchdog_exit", False)
+    if not isinstance(watchdog_exit, bool):
+        raise ConfigError("watchdog_exit must be true or false (default false)")
     cache_ram = raw.get("adhoc_cache_ram_mb", 0)
     if isinstance(cache_ram, bool) or not isinstance(cache_ram, int) or not 0 <= cache_ram <= 1_048_576:
         raise ConfigError("adhoc_cache_ram_mb must be a whole number of MiB between 0 (off) and 1048576")
@@ -889,6 +906,10 @@ def load_config(path: str | Path) -> NodeConfig:
         update_repo=update_repo,
         update_branch=update_branch,
         update_check_seconds=update_check,
+        log_file=(base / log_name).resolve() if log_name else None,
+        watchdog_seconds=watchdog_seconds,
+        watchdog_failures=watchdog_failures,
+        watchdog_exit=watchdog_exit,
         adhoc_cache_ram_choices_mb=tuple(dict.fromkeys(cache_ram_choices)),
         model_folders=tuple(dict.fromkeys(f.rstrip("/") or "/" for f in model_folders)),
         model_search_depth=search_depth,

@@ -30,6 +30,7 @@ param(
     [string] $TaskName = "AI-Launcher-Pro node",
     [string] $ServiceName = "AI-Launcher-Pro",
     [switch] $AsService,
+    [int] $StartDelay = 30,                         # seconds the scheduled task waits after log-on before it starts the node (the network card may not have its address yet); 0 = none
     [switch] $SetPrivate,                           # also switch this machine's network from Public to Private (the firewall rule below only applies to Private)
     [switch] $Ask,                                  # ask for the address when -Bind is missing (install.bat sets it)
     [switch] $DryRun,
@@ -247,6 +248,7 @@ if ($AsService) {
 Invoke-Step "register the scheduled task '$TaskName' (starts the node at every log-on) and start it" {
     $action = New-ScheduledTaskAction -Execute $Exe -Argument "serve --config `"$Config`"" -WorkingDirectory $Target
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    if ($StartDelay -gt 0) { $trigger.Delay = "PT${StartDelay}S" }
     $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
