@@ -398,6 +398,7 @@ def _serve(config_path: str) -> int:
         from .history import Sampler
         Sampler(service.sample, service.history).start()                 # curves for the web page, in memory only
     service.network.start()                                              # one slow reading every 15 minutes by default
+    service.start_gpu_health()                                           # the gpu_health load test, once, a while after the start (only with gpu_health.load_test)
     if cfg.watchdog_seconds:
         from .watchdog import Watchdog, probe_url
         Watchdog(probe_url(str(cfg.bind), cfg.port, cfg.tls), cfg.watchdog_seconds, cfg.watchdog_failures, cfg.watchdog_exit,
@@ -460,6 +461,31 @@ def _update_command(a) -> int:
         return 1
 
 
+def _gpu_health_command(a) -> int:
+    """`ainode gpu-health`: the node's own check, run here so it works with the node stopped; the exit code (0 ok, 1 warn, 2 crit) is for scripts."""
+    from . import gpuhealth
+    try:
+        settings = load_config(a.config).gpu_health
+    except ConfigError:
+        settings = gpuhealth.GpuHealthSettings()                      # no (valid) config yet: the defaults still answer
+    r = gpuhealth.GpuHealth(Path("/sys"), settings).report()
+    if a.json:
+        import json
+        print(json.dumps(r, indent=2, default=str))
+    elif not r["available"]:
+        print(r["note"])
+    else:
+        for g in r["gpus"]:
+            c = g["clocks"] or {}
+            clk = " / ".join(f"{n} {c[n]['mhz']}/{c[n]['max_mhz']} MHz" for n in ("sclk", "mclk", "fclk") if n in c) or "no clock readings"
+            print(f"{g['address']}  {g['card'] or '-':<6} {g['level'].upper():<4} busy {g['busy_pct']}%  {clk}  cap {g['power']['cap_w']} W (default {g['power']['default_w']})  "
+                  f"level {g['perf_level']}  link {g['link']['speed_gt']} GT/s x{g['link']['width']}")
+            for f in g["findings"]:
+                print(f"    {f['level']}: {f['message']}")
+        print(f"\n{r['level'].upper()}: {len(r['findings'])} finding(s). {r['note']}")
+    return {"ok": 0, "warn": 1, "crit": 2}[r["level"]]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ainode", description="AI-Launcher-Pro node daemon")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -475,6 +501,9 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--apply", action="store_true", help="install the newest commit (Windows: the node stops and starts again in about a minute; config and token are kept)")
     gp = sub.add_parser("gpus", help="list the GPUs this machine has (PCI vendor and device) and print a gpus: block to paste into config.yaml; changes nothing")
     gp.add_argument("--config", default="config.yaml", help="used only to say which of them are already configured")
+    gh = sub.add_parser("gpu-health", help="is every GPU running at its speed? clocks under load, power cap, level, PCIe link and errors per card (the same answer as node_gpu_health); changes nothing. Exit code 0 ok, 1 warn, 2 crit")
+    gh.add_argument("--config", default="config.yaml", help="its gpu_health block holds the thresholds and the values the owner declared")
+    gh.add_argument("--json", action="store_true", help="print the whole answer as JSON")
     hw = sub.add_parser("hardware", help="look at the GPUs again and write them into config.yaml (a block between the hardware markers; the rest is kept, a backup is made); without --write it only shows what it would do")
     hw.add_argument("--config", default="config.yaml")
     hw.add_argument("--write", action="store_true", help="really write config.yaml")
@@ -579,6 +608,8 @@ def main(argv: list[str] | None = None) -> int:
         print("\nPaste into config.yaml once you have checked it (nothing was changed; the node enables no GPU by itself):\n")
         print(gpudetect.gpus_block(found), end="")
         return 0
+    if a.command == "gpu-health":
+        return _gpu_health_command(a)
     if a.command == "hardware":
         from . import hwconfig
         try:

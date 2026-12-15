@@ -93,6 +93,32 @@ health_interval_seconds: 2
 # is "warn" from pcie_warn_per_hour correctable errors in the last hour (a few isolated ones are normal) and "crit" at any non-fatal or fatal error.
 # pcie_warn_per_hour: 20
 # pcie_file: pcie_errors.jsonl
+# GPU health (node_gpu_health, `ainode gpu-health`, a line in node_status warnings): a card that is busy while its clocks stay low runs at a fraction of its speed and slows every
+# model split over it. All numbers below are the defaults; the cards are named by PCI address (`ainode gpus` shows it), never by index. `expected` says what you set on purpose
+# (a power cap, a forced level, a link kept at Gen2): a card that differs from it is a warning, one that matches is not. Clocks are judged only while a card is busy.
+# gpu_health:
+#   enabled: true
+#   busy_min_pct: 90            # a card counts as loaded from this gpu_busy_percent
+#   clock_min_pct: 60           # loaded and the core clock under this % of its top state: stuck (crit)
+#   mem_clock_min_pct: 60       # the same for the memory clock
+#   confirm_samples: 3          # readings in a row (probe_interval_seconds apart) before a card is called stuck
+#   sibling_pct: 60             # a loaded card under this % of the core clock of its loaded same-model siblings: warn
+#   aer_warn: 20                # correctable PCIe errors since the node started, from which a card is warn
+#   expected:
+#     "43:00.0": {power_cap_w: 160, perf_level: auto, link_speed: 8.0, link_width: 16}     # any of the four may be left out
+#   # The load test: an idle card sits at its lowest clocks, so only a short job shows a stuck card. The node runs it once, `start_delay_seconds` after it starts (a reboot of the
+#   # machine too), on each card no model is using, one at a time (`docker run` with that card's devices, no network), reads the clocks every second and removes the container.
+#   # A card whose clocks stay low under load is crit (its verdict stays in node_gpu_health until the next run); the job's speed is kept as the card's best in baseline_file
+#   # (next to this file; delete it after a change of model or power cap) and a later run under canary_min_pct of it is warn. llama-bench with `-o json` on a small model fits.
+#   load_test:
+#     image: mi50-llama:rocm721
+#     command: [/app/llama-bench, -m, /models/small-model.gguf, -p, "4096", -n, "128", -ngl, "99", -r, "2", -o, json]    # the first word is the program, run instead of the image's entrypoint
+#     volumes: ["/mnt/models:/models:ro"]
+#     timeout_seconds: 120
+#     at_start: true
+#     start_delay_seconds: 60
+#     canary_min_pct: 70
+#     baseline_file: gpu_canary.json
 # Fans: the node never sets a fan; it reads the state file of the fan daemon (fans/ainode-fans, installed with install.sh --with-fans) and warns when the
 # daemon has stopped (state older than fans_state_max_age_s), a fan told to run does not turn or turns far slower than expected, or a sensor cannot be read. No daemon = nothing shown, no warning.
 # fans_state_file: /run/ainode-fans/state.json   # empty = do not read it

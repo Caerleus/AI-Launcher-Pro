@@ -203,6 +203,7 @@
     <section class="card"><h2>Busiest processes</h2><pre id="procs"></pre></section>
     <section class="card"><h2>Audit log (last 15)</h2><pre id="audit"></pre></section>
     <section class="card" id="pcieCard"><h2>PCIe errors</h2><div id="pcie"></div></section>
+    <section class="card" id="gpuHealthCard" hidden><h2>GPU health</h2><div id="gpuHealth"></div></section>
     <section class="card" id="fansCard" hidden><h2>Fans</h2><div id="fans"></div></section>
   </div>
   <dialog id="shellDlg" class="popup" aria-labelledby="shellDlgTitle">
@@ -545,6 +546,23 @@ function showPcie(d) {
     if (detail) kids.push(el("div", "sub", detail));
   });
   kids.push(el("div", "note", "Sampled once an hour (" + d.samples + " kept). A few correctable errors are normal; yellow from the owner's pcie_warn_per_hour, red at any non-fatal or fatal error."));
+  fill(box, ...kids);
+}
+
+// ── GPU health: each card's clocks under load, power cap, level and PCIe link against what they should be (node_gpu_health; read only). Hidden where the node has no GPU it can read. ──
+function showGpuHealth(d) {
+  const card = $("gpuHealthCard"), box = $("gpuHealth");
+  if (!d || d.__error || !d.available) { card.hidden = true; return; }
+  card.hidden = false;
+  const kids = [];
+  d.gpus.forEach(g => {
+    const c = g.clocks || {}, mhz = n => c[n] && c[n].mhz !== null ? c[n].mhz + " MHz" : "?";
+    const r = el("div", "row"), right = el("span", "val", (g.busy_pct === null ? "?" : g.busy_pct) + " % busy · core " + mhz("sclk") + " · memory " + mhz("mclk") + " ");
+    right.append(tag(g.level));
+    r.append(el("span", "label", g.address + (g.card ? " (" + g.card + ")" : "")), right); kids.push(r);
+    g.findings.forEach(f => kids.push(el("div", "sub", f.message)));
+  });
+  kids.push(el("div", "note", "Judged while a card is busy, from the readings the node keeps. Red: a busy card whose clocks stay low runs at a fraction of its speed (power the machine off completely). Yellow: a power cap, level or link that differs from gpu_health.expected in the owner's config."));
   fill(box, ...kids);
 }
 
@@ -1238,7 +1256,7 @@ async function refresh() {
   if (busy) return; busy = true;
   try {
     const info = await api("node_info");                                // one probe first: an untrusted browser gets one 401, not six
-    const [status, disks, inv, procs, audit, inf, hist, net, presets, profiles, boot, engines, pcie, fans] = await Promise.all([safe("node_status"), safe("node_disks"), safe("node_inventory"), safe("node_processes"), safe("audit_tail", { count: 15 }), safe("node_inference"), safe("node_history", { minutes: 30 }), safe("node_network"), safe("preset_list"), safe("profile_list"), safe("node_boot"), safe("image_engines"), safe("node_pcie"), safe("node_fans")]);
+    const [status, disks, inv, procs, audit, inf, hist, net, presets, profiles, boot, engines, pcie, fans, gpuHealth] = await Promise.all([safe("node_status"), safe("node_disks"), safe("node_inventory"), safe("node_processes"), safe("audit_tail", { count: 15 }), safe("node_inference"), safe("node_history", { minutes: 30 }), safe("node_network"), safe("preset_list"), safe("profile_list"), safe("node_boot"), safe("image_engines"), safe("node_pcie"), safe("node_fans"), safe("node_gpu_health", { probe: false })]);
     HIST = hist;
     $("login").hidden = true; $("app").hidden = false;
     $("dot").className = "up"; $("title").textContent = info.name ? info.name : "AI node";
@@ -1248,7 +1266,7 @@ async function refresh() {
     $("setLan").disabled = $("setInternet").disabled = !CTL.may;
     safe("recipe_list").then(showRecipes).catch(() => {});
     safe("update_check").then(u => showUpdate(u, info)).catch(() => {});
-    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showChooser(info, engines); showInference(inf); showCurves(); showNetwork(net); showPcie(pcie); showFans(fans);
+    showBanner(status, disks); showShell(info); showGpus(status, boot); showControl(info, status, presets, profiles); showPower(info); $("hwUpdate").disabled = !(info.ui_control && info.mode === "operational"); showCpu(status); showDisks(disks); showSensors(status); showModels(status, presets); if (Date.now() - MD_AT > 60000) loadModelsDisk().catch(() => {}); showEngines(info, engines); showChooser(info, engines); showInference(inf); showCurves(); showNetwork(net); showPcie(pcie); showGpuHealth(gpuHealth); showFans(fans);
     $("procs").textContent = procs.__error ? "Could not read: " + procs.__error : procs.output;
     $("audit").textContent = audit.__error ? "Could not read: " + audit.__error : audit.slice().reverse().map(a => a.ts + "  " + a.source + "  " + a.action + (a.ok ? "" : "  FAILED")).join("\n");
     $("updated").textContent = "Updated " + new Date().toLocaleTimeString();

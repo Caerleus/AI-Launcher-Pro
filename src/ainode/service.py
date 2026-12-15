@@ -14,13 +14,14 @@ import re
 import shlex
 import socket
 import threading
+import posixpath
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from pydantic import ValidationError, validate_call
 
-from . import __version__, buildinfo, cpumon, fansmon, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
+from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
 from .audit import AuditLog
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
@@ -109,6 +110,7 @@ class NodeService:
         self._scan_failed: dict[tuple[str, str], tuple[float, str]] = {}   # (image, image id) -> when a look inside it last failed, and why
         self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
         self.fans = fansmon.FansReader(config.fans_state_file, config.fans_state_max_age_s)
+        self.gpu_health = gpuhealth.GpuHealth(self._sys, config.gpu_health, sleep=sleep or time.sleep, base_dir=config.base_dir)       # reads the cards once now, at start-up
         self._last_counters: dict[str, dict] = {}
         self.prefs = netcheck.Prefs(config.prefs_file, {"network_lan": config.network_check_lan, "network_internet": config.network_check_internet})
         self.network = netcheck.NetworkMonitor(config.network_check_interval_seconds, self.prefs, self._check_lan,
@@ -223,7 +225,7 @@ class NodeService:
                 "gpus": gpus,
                 "gpus_not_configured": self._gpus_not_configured(),       # cards the machine has that config.yaml does not use yet: shown, never enabled
                 "cpu": (cpu := self._win.cpu_status() if self._win else self.cpu_monitor.read()),
-                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.fans.warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
+                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
                 "sensors": hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None,
                 **({} if docker.ok else {"error": docker.stderr.strip() or f"docker exit code {docker.returncode}"})}
 
@@ -339,6 +341,64 @@ class NodeService:
         """PCIe error counters (AER) of every device that reports them: totals since boot, errors in the last hour and the last 24 hours, and a level (ok, warn from
         `pcie_warn_per_hour` correctable errors in an hour, crit for any non-fatal or fatal error), worst first. Sampled once an hour and kept in `pcie_file`. Reads only."""
         return self.pcie.report()
+
+    def start_gpu_health(self) -> None:
+        """At node start: the load test of gpu_health, once, `start_delay_seconds` later (docker and the network need time after a boot). Nothing happens without `gpu_health.load_test`."""
+        lt = self.config.gpu_health.load_test
+        if lt is None or not lt.at_start or not self.config.gpu_health.enabled or self._win:
+            return
+        timer = threading.Timer(lt.start_delay_seconds, self._gpu_load_test_safe)
+        timer.daemon = True
+        timer.start()
+
+    def _gpu_load_test_safe(self) -> None:
+        try:
+            self.run_gpu_load_test()
+        except Exception as e:                               # a check must never take the node down
+            self.audit.record(source="node", action="gpu_load_test", args={}, ok=False, error=f"{type(e).__name__}: {e}")
+
+    def run_gpu_load_test(self) -> dict[str, dict]:
+        """The load test, one card at a time, on the cards no model is using: starts the job of `gpu_health.load_test` the way a model is started, reads the clocks meanwhile and
+        removes the container. Returns the result of each card by PCI address; the audit log gets one line per card."""
+        lt = self.config.gpu_health.load_test
+        if lt is None or self._win:
+            return {}
+        if not self._bench_lock.acquire(blocking=False):      # a speed test is running: it would measure this one
+            return {}
+        results: dict[str, dict] = {}
+        try:
+            taken = {c for ci in self.launcher.containers(running_only=True) for c in ci.gpus}
+            for card in sorted(self.config.gpus, key=int):
+                spec = self.config.spec_for(card)
+                address = gpuhealth.address_of(self._sys, self.config.gpus[card])
+                if card in taken or address is None or spec.backend == "cpu":
+                    continue
+                name = f"gpucheck-{card}"
+                workdir = [f"--workdir={posixpath.dirname(lt.command[0])}"] if lt.command[0].startswith("/") else []
+                argv = ["docker", "run", "--rm", f"--name={name}", "--network=none", *workdir, *self.launcher.gpu_args(spec.backend, (card,)),
+                        *[a for v in lt.volumes for a in ("--volume", v)], "--entrypoint", lt.command[0], lt.image, *lt.command[1:]]
+
+                def execute():
+                    r = self.executor.run(argv, timeout=float(lt.timeout_seconds))
+                    return r.ok, (r.stdout if r.ok else (r.stderr.strip() or f"exit code {r.returncode}"))
+                self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
+                results[address] = self.gpu_health.run_load_test(address, execute)
+                self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
+                r = results[address]
+                self.audit.record(source="node", action="gpu_load_test", args={"card": card, "address": address}, ok=bool(r["ok"] and not r["stuck"]),
+                                  error=None if r["ok"] and not r["stuck"] else (r["error"] or ("clocks stuck low under load" if r["stuck"] else "the card was not loaded")))
+        finally:
+            self._bench_lock.release()
+        return results
+
+    @action(Level.READ)
+    def node_gpu_health(self, probe: bool = True) -> dict:
+        """Is every GPU running at its speed? Per card (named by PCI address, with its sysfs `card`): core / memory / fabric clock now and at its top state, busy %, power cap against the
+        card's default, performance level and profile, PCIe link now against its maximum, and PCIe errors since the node started. A card that is busy while its clocks stay low (stuck at
+        half speed, the usual sign of a card that needs a full power-off) is `crit`; a power cap, performance level or link that differs from what `gpu_health.expected` declares is `warn`.
+        `findings` lists what is wrong, `level` is the worst (ok, warn, crit). With `probe` (the default) it reads the cards several times first, which takes a few seconds; `probe: false` judges
+        from the readings the node already has (what the web page asks for). Reads only: it sets nothing and starts no load."""
+        return self.gpu_health.report(probe=probe)
 
     @action(Level.READ)
     def node_fans(self) -> dict:
