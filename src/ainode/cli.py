@@ -482,6 +482,9 @@ def _gpu_health_command(a) -> int:
                   f"level {g['perf_level']}  link {g['link']['speed_gt']} GT/s x{g['link']['width']}")
             for f in g["findings"]:
                 print(f"    {f['level']}: {f['message']}")
+        for f in r["findings"]:
+            if not f["address"]:                                                     # a configured card no GPU matches: it belongs to no card line above
+                print(f"{f['card']}  {f['level'].upper()}: {f['message']}")
         print(f"\n{r['level'].upper()}: {len(r['findings'])} finding(s). {r['note']}")
     return {"ok": 0, "warn": 1, "crit": 2}[r["level"]]
 

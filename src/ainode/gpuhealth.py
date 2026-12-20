@@ -199,10 +199,10 @@ def read_cards(sys: Path) -> list[dict]:
 
 
 def address_of(sys: Path, devices) -> str | None:
-    """The PCI address behind the device files a configured card hands to a container (`/dev/dri/card1` -> `0000:0b:00.0`), or None."""
-    for dev in devices:
-        name = Path(dev).name
-        if name.startswith("card"):
+    """The PCI address behind the device files a configured card hands to a container (`/dev/dri/card1` -> `0000:0b:00.0`), or None. The render node is read first: it keeps its number
+    when the kernel renumbers the `cardN` nodes, which an old entry of config.yaml would then point at another card or at none."""
+    for name in sorted((Path(dev).name for dev in devices), key=lambda n: not n.startswith("renderD")):
+        if name.startswith(("card", "renderD")):
             try:
                 found = (Path(sys) / "class" / "drm" / name / "device").resolve().name
             except OSError:
@@ -221,6 +221,7 @@ class GpuHealth:
         lt = settings.load_test
         self.baseline = Baseline(Path(base_dir) / lt.baseline_file if base_dir and lt else None)
         self.load_results: dict[str, dict] = {}          # PCI address -> the last load test of that card (kept until the next one)
+        self.untested: dict[str, str] = {}               # entry of `gpus` in config.yaml -> why the last pass skipped it (its device files match no GPU of this machine)
         self._tap: tuple[str, list] | None = None         # (address, rows): every reading of that card while a load test runs, however long it takes
         self._hist: dict[str, deque] = {}
         self._lock = threading.Lock()
@@ -290,6 +291,13 @@ class GpuHealth:
             slow = bool(lt) and min(versus.get(a, {"x": 100}).values()) < lt.sibling_speed_warn_pct
             if r["stuck"] is False and not slow and any(k in r for k in ("pp_tps", "tg_tps")):
                 self.baseline.remember(a, {k: r[k] for k in ("pp_tps", "tg_tps") if k in r})
+
+    def set_untested(self, untested: dict[str, str]) -> None:
+        """After a pass: the configured cards it could not test, with the reason. They stay reported until a later pass tests them."""
+        self.untested = dict(untested)
+
+    def _untested_findings(self) -> list[dict]:
+        return [{"address": "", "card": f"gpus[{key}]", "level": "warn", "check": "load_test_not_run", "message": why} for key, why in self.untested.items()]
 
     def _aer_since_start(self, address: str) -> dict[str, int] | None:
         entry = pciemon.read_devices(self.sys).get(address)
@@ -404,6 +412,7 @@ class GpuHealth:
             gpus.append({**c, "level": fs[0]["level"] if fs else "ok", "findings": fs, "aer_since_start": self._aer_since_start(c["address"]), "load_test": self.load_results.get(c["address"]),
                          "expected": vars(self.settings.expected[c["address"]]) if c["address"] in self.settings.expected else None})
             flat += [{"address": c["address"], "card": c["card"], **f} for f in fs]
+        flat += self._untested_findings()
         gpus.sort(key=lambda g: (rank.get(g["level"], 2), g["address"]))
         flat.sort(key=lambda f: (rank[f["level"]], f["address"]))
         return {"available": True, "level": flat[0]["level"] if flat else "ok", "gpus": gpus, "findings": flat,
@@ -419,4 +428,4 @@ class GpuHealth:
         if not cards:
             return []
         found = self._findings(cards)
-        return [f"GPU {c['address']}{' (' + c['card'] + ')' if c['card'] else ''}: {f['message']}" for c in cards for f in found[c["address"]]]
+        return [f"GPU {c['address']}{' (' + c['card'] + ')' if c['card'] else ''}: {f['message']}" for c in cards for f in found[c["address"]]] + [f"{f['card']}: {f['message']}" for f in self._untested_findings()]

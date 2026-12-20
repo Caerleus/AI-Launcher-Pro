@@ -388,6 +388,55 @@ def test_the_node_runs_the_job_on_idle_cards_only_and_removes_the_container(make
     assert not lines or any(l["action"] == "gpu_load_test" for l in lines)
 
 
+def link_drm(sys, name, device):
+    """`/sys/class/drm/<name>` -> that device's drm folder, with its `device` link back (what the kernel gives)."""
+    (sys / "class/drm").mkdir(parents=True, exist_ok=True)
+    (sys / "class/drm" / name).symlink_to(device / "drm" / name)
+    if not (device / "drm" / name / "device").exists():
+        (device / "drm" / name / "device").symlink_to(device)
+
+
+def test_the_render_node_finds_the_card_when_the_kernel_renumbered_the_card_nodes(tmp_path):
+    a = make_gpu(tmp_path, "0000:0b:00.0", "card1")
+    b = make_gpu(tmp_path, "0000:46:00.0", "card2")
+    make_gpu(tmp_path, "0000:46:00.0", "renderD130")
+    link_drm(tmp_path, "card1", a)
+    link_drm(tmp_path, "card2", b)                                       # config.yaml still says card1 for the card that is now card2
+    link_drm(tmp_path, "renderD130", b)
+    assert gpuhealth.address_of(tmp_path, ["/dev/dri/card1", "/dev/dri/renderD130"]) == "0000:46:00.0"
+    assert gpuhealth.address_of(tmp_path, ["/dev/dri/card1"]) == "0000:0b:00.0"      # without a render node the card node still works, as before
+    assert gpuhealth.address_of(tmp_path, ["/dev/dri/card9", "/dev/dri/renderD131"]) is None
+
+
+def test_a_configured_card_no_gpu_matches_is_reported_and_not_skipped_in_silence(make_service, hermetic_machine):
+    from ainode.executor import CommandResult
+    sys = hermetic_machine / "sys"
+    d = make_gpu(sys, "0000:0b:00.0", "card1", busy=0, sclk=808, mclk=350)
+    link_drm(sys, "card1", d)
+
+    def docker(argv):
+        if argv[:2] == ("docker", "run"):
+            make_gpu(sys, "0000:0b:00.0", "card1", busy=99, sclk=1700, mclk=1000)
+            svc.gpu_health.sample(), svc.gpu_health.sample(), svc.gpu_health.sample()
+            return CommandResult(argv, 0, bench(500, 50), "")
+        return None
+    from conftest import FakeExecutor
+    svc = make_service(FakeExecutor(handler=docker), gpu_health={"load_test": LOAD, "probe_interval_seconds": 0})
+    out = svc.run_gpu_load_test()
+    assert list(out) == ["0000:0b:00.0"]
+    assert list(svc.gpu_health.untested) == ["1"] and "ainode hardware" in svc.gpu_health.untested["1"]      # card 1 of the test config (card2 / renderD129) is on no GPU here
+    report = svc.node_gpu_health(probe=False)
+    missing = [f for f in report["findings"] if f["check"] == "load_test_not_run"]
+    assert [(f["card"], f["level"], f["address"]) for f in missing] == [("gpus[1]", "warn", "")] and report["level"] == "warn"
+    assert any(w.startswith("gpus[1]: ") for w in svc.gpu_health.warnings())
+    line = [l for l in svc.audit.tail(10) if l["action"] == "gpu_load_test" and l["args"]["card"] == "1"][0]
+    assert line["ok"] is False and "matches no GPU" in line["error"]
+    make_gpu(sys, "0000:43:00.0", "card2", busy=0, sclk=808, mclk=350)                  # the entry is right again: a later pass clears the warning
+    link_drm(sys, "card2", sys / "bus/pci/devices/0000:43:00.0")
+    svc.run_gpu_load_test()
+    assert svc.gpu_health.untested == {} and not [f for f in svc.node_gpu_health(probe=False)["findings"] if f["check"] == "load_test_not_run"]
+
+
 def test_a_node_without_a_load_test_runs_nothing(make_service):
     svc = make_service()
     assert svc.run_gpu_load_test() == {} and svc.executor.calls == []

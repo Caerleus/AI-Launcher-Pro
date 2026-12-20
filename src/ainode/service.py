@@ -366,11 +366,15 @@ class NodeService:
         if not self._bench_lock.acquire(blocking=False):      # a speed test is running: it would measure this one
             return {}
         results: dict[str, dict] = {}
+        untested: dict[str, str] = {}
         try:
             taken = {c for ci in self.launcher.containers(running_only=True) for c in ci.gpus}
             for card in sorted(self.config.gpus, key=int):
                 spec = self.config.spec_for(card)
                 address = gpuhealth.address_of(self._sys, self.config.gpus[card])
+                if card not in taken and address is None and spec.backend != "cpu":         # a card nobody could test must not pass for a healthy one
+                    untested[card] = (f"config.yaml gpus '{card}' ({', '.join(self.config.gpus[card])}) matches no GPU of this machine, so the load test did not run on it: "
+                                      f"run `ainode hardware --config config.yaml --write`")
                 if card in taken or address is None or spec.backend == "cpu":
                     continue
                 name = f"gpucheck-{card}"
@@ -387,6 +391,9 @@ class NodeService:
         finally:
             self._bench_lock.release()
         self.gpu_health.settle_load_tests(list(results))             # the cards of one model are compared with each other, then the saved best speeds are raised
+        self.gpu_health.set_untested(untested)
+        for card, why in untested.items():
+            self.audit.record(source="node", action="gpu_load_test", args={"card": card, "address": None}, ok=False, error=why)
         for card in sorted(self.config.gpus, key=int):
             address = gpuhealth.address_of(self._sys, self.config.gpus[card])
             r = results.get(address)
