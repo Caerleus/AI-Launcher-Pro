@@ -118,6 +118,8 @@ health_interval_seconds: 2
 #     at_start: true
 #     start_delay_seconds: 60
 #     canary_min_pct: 70
+#     sibling_speed_warn_pct: 75   # the cards of one model run the same job in one pass: under this % of the best of them (prefill or generation) is warn
+#     sibling_speed_crit_pct: 50   # ... under this % is crit. No saved baseline is needed, so the first run already shows a slow card; a slow card never becomes the saved reference
 #     baseline_file: gpu_canary.json
 # Fans: the node never sets a fan; it reads the state file of the fan daemon (fans/ainode-fans, installed with install.sh --with-fans) and warns when the
 # daemon has stopped (state older than fans_state_max_age_s), a fan told to run does not turn or turns far slower than expected, or a sensor cannot be read. No daemon = nothing shown, no warning.

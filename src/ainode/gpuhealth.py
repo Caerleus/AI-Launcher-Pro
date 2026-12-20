@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import pciemon
-from .gpucanary import Baseline, LoadTestSettings, judge_samples, parse_bench, parse_load_test
+from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_samples, parse_bench, parse_load_test
 
 PERF_LEVELS = ("auto", "low", "high", "manual", "profile_standard", "profile_min_sclk", "profile_min_mclk", "profile_peak")
 _ADDRESS = re.compile(r"(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
@@ -247,8 +247,10 @@ class GpuHealth:
                 "sclk_mhz": clocks.get("sclk", {}).get("mhz")}
 
     # the load test: the node starts the job (service.py), this keeps the clocks it saw and the verdict
-    def run_load_test(self, address: str, execute: Callable[[], tuple[bool, str]]) -> dict:
-        """Runs `execute` (it starts the job and returns (ok, its output or the error)) while reading the cards every `probe_interval_seconds`, then judges the readings of `address`."""
+    def run_load_test(self, address: str, execute: Callable[[], tuple[bool, str]], settle: bool = True) -> dict:
+        """Runs `execute` (it starts the job and returns (ok, its output or the error)) while reading the cards every `probe_interval_seconds`, then judges the readings of `address`.
+        With `settle` (the default) the speed is also compared with the saved best and kept at once; a pass over several cards passes False and calls `settle_load_tests` after the last one,
+        so the cards of one model are compared with each other before any speed becomes a reference."""
         s, own, stop = self.settings, [], threading.Event()
         self._tap = (address, own)
 
@@ -266,13 +268,28 @@ class GpuHealth:
             self._tap = None
         verdict = judge_samples(own, s.busy_min_pct, s.clock_min_pct, s.mem_clock_min_pct, s.confirm_samples)
         measured = parse_bench(text) if ok else {}
-        result = {"at": self._clock(), "ok": ok, **verdict, **measured, "error": None if ok else (text or "the job failed")[-300:]}
-        if ok and verdict["stuck"] is False and measured:
-            if versus := self.baseline.compare(address, measured):      # against the best before this run (nothing to compare with on the first run)
-                result["vs_best_pct"] = versus
-            self.baseline.remember(address, measured)
+        base = self.sys / "bus" / "pci" / "devices" / address
+        result = {"at": self._clock(), "ok": ok, "model": f"{_read(base / 'vendor')}:{_read(base / 'device')}", **verdict, **measured,
+                  "error": None if ok else (text or "the job failed")[-300:]}
+        if ok and verdict["stuck"] is False and measured and (versus := self.baseline.compare(address, measured)):      # against the best before this run (nothing to compare with on the first run)
+            result["vs_best_pct"] = versus
         self.load_results[address] = result
+        if settle:
+            self.settle_load_tests([address])
         return result
+
+    def settle_load_tests(self, addresses: list[str]) -> None:
+        """After a pass of load tests: each card's speed against the best card of its model in the same pass (`vs_siblings_pct`), then the saved best speeds are raised by the cards
+        that ran fine, are not stuck and are not far under their siblings: a slow card never becomes the reference, not even on the first run."""
+        lt = self.settings.load_test
+        runs = {a: self.load_results[a] for a in addresses if a in self.load_results and self.load_results[a]["ok"]}
+        versus = compare_siblings(runs)
+        for a, r in runs.items():
+            if a in versus:
+                r["vs_siblings_pct"] = versus[a]
+            slow = bool(lt) and min(versus.get(a, {"x": 100}).values()) < lt.sibling_speed_warn_pct
+            if r["stuck"] is False and not slow and any(k in r for k in ("pp_tps", "tg_tps")):
+                self.baseline.remember(a, {k: r[k] for k in ("pp_tps", "tg_tps") if k in r})
 
     def _aer_since_start(self, address: str) -> dict[str, int] | None:
         entry = pciemon.read_devices(self.sys).get(address)
@@ -356,7 +373,14 @@ class GpuHealth:
                 f"{r['mclk_pct_median']:g}% of the top state: the card runs at a fraction of its speed. Power the machine off completely (power cable out) and start it again")
         elif r["stuck"] is None:
             add(a, "warn", "load_test_not_loaded", f"the load test did not load the card ({r['loaded']} of {r['readings']} readings busy): its clocks could not be judged")
-        floor = self.settings.load_test.canary_min_pct if self.settings.load_test else 70
+        lt = self.settings.load_test
+        if r["stuck"] is not True and (sib := r.get("vs_siblings_pct")) and lt:        # a stuck card is already crit above
+            low = min(sib.values())
+            if low < lt.sibling_speed_warn_pct:
+                label = ", ".join(f"{ {'pp_pct': 'prefill', 'tg_pct': 'generation'}[k] } {v}%" for k, v in sib.items())
+                add(a, "crit" if low < lt.sibling_speed_crit_pct else "warn", "sibling_speed",
+                    f"in the load test this card ran at {label} of the best card of the same model in the same pass (warn under {lt.sibling_speed_warn_pct}%, crit under {lt.sibling_speed_crit_pct}%)")
+        floor = lt.canary_min_pct if lt else 70
         for key, label in (("pp_pct", "prefill"), ("tg_pct", "generation")):
             pct = (r.get("vs_best_pct") or {}).get(key)
             if pct is not None and pct < floor:

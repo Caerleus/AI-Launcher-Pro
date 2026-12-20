@@ -271,6 +271,80 @@ def test_a_load_test_that_ran_fine_leaves_nothing_to_report(tmp_path):
     assert h.report(probe=False)["level"] == "ok"
 
 
+CARDS = (("0000:0b:00.0", "card1"), ("0000:43:00.0", "card2"), ("0000:46:00.0", "card3"))
+
+
+def three_cards(tmp_path):
+    for addr, card in CARDS:
+        make_gpu(tmp_path, addr, card, busy=0, sclk=808, mclk=350)
+    return loaded_health(tmp_path, base=tmp_path)
+
+
+def run_pass(h, sys, speeds):
+    """A pass over cards the way the node does it: each job loads its card for a few readings, nothing is kept until the pass is settled."""
+    cards = dict(CARDS)
+    for address, (pp, tg) in speeds.items():
+        def execute(address=address, pp=pp, tg=tg):
+            make_gpu(sys, address, cards[address], busy=99, sclk=1700, mclk=1000)
+            for _ in range(4):
+                h.sample()
+            make_gpu(sys, address, cards[address], busy=0, sclk=808, mclk=350)
+            return True, bench(pp, tg)
+        h.run_load_test(address, execute, settle=False)
+    h.settle_load_tests(list(speeds))
+
+
+def test_a_card_at_859_350_under_load_is_stuck_with_the_real_numbers_of_the_20_12(tmp_path):
+    levels = dict(sclk_levels=(859, 860, 1153, 1316, 1425, 1514, 1583, 1654, 1700), mclk_levels=(350, 800, 1000))      # the tables of the MI50 on PC3
+    make_gpu(tmp_path, busy=0, sclk=859, mclk=350, **levels)
+    h = loaded_health(tmp_path)
+
+    def execute():
+        make_gpu(tmp_path, busy=99, sclk=859, mclk=350, **levels)
+        for _ in range(4):
+            h.sample()
+        return True, bench(562, 44)
+    r = h.run_load_test("0000:43:00.0", execute)
+    assert r["stuck"] is True and r["sclk_pct_median"] == 51 and r["mclk_pct_median"] == 35          # what the card really showed, not 100
+    assert checks(h.report(probe=False), "0000:43:00.0")["load_test_stuck"] == "crit"
+
+
+def test_a_card_at_two_thirds_of_its_siblings_is_warned_on_the_first_run_with_no_saved_baseline(tmp_path):
+    h = three_cards(tmp_path)
+    run_pass(h, tmp_path, {"0000:0b:00.0": (1477, 120), "0000:43:00.0": (997, 82), "0000:46:00.0": (1431, 119)})
+    out = h.report(probe=False)
+    assert checks(out, "0000:43:00.0") == {"sibling_speed": "warn"} and out["level"] == "warn"
+    assert checks(out, "0000:0b:00.0") == {} and checks(out, "0000:46:00.0") == {}
+    assert h.load_results["0000:43:00.0"]["vs_siblings_pct"] == {"pp_pct": 68, "tg_pct": 68}
+    saved = json.loads((tmp_path / "gpu_canary.json").read_text())
+    assert "0000:43:00.0" not in saved and set(saved) == {"0000:0b:00.0", "0000:46:00.0"}         # the slow card is not the reference, even though it was first to be measured here
+
+
+def test_a_card_under_half_of_its_siblings_is_crit_and_the_thresholds_are_the_settings(tmp_path):
+    h = three_cards(tmp_path)
+    run_pass(h, tmp_path, {"0000:0b:00.0": (1477, 120), "0000:43:00.0": (562, 44), "0000:46:00.0": (1431, 119)})
+    assert checks(h.report(probe=False), "0000:43:00.0") == {"sibling_speed": "crit"}
+    custom = three_cards(tmp_path)
+    custom.settings = gpuhealth.parse_settings({"load_test": {**LOAD, "sibling_speed_warn_pct": 60, "sibling_speed_crit_pct": 30}, "probe_interval_seconds": 0})
+    run_pass(custom, tmp_path, {"0000:0b:00.0": (1477, 120), "0000:43:00.0": (997, 82), "0000:46:00.0": (1431, 119)})
+    assert custom.report(probe=False)["level"] == "ok"                                              # 67 % is above a 60 % limit
+
+
+def test_one_card_of_a_model_has_nobody_to_compare_with_and_a_stuck_card_is_never_the_best(tmp_path):
+    make_gpu(tmp_path, busy=0, sclk=808, mclk=350)
+    h = loaded_health(tmp_path)
+    run_pass(h, tmp_path, {"0000:43:00.0": (300, 30)})
+    assert "vs_siblings_pct" not in h.load_results["0000:43:00.0"]
+    assert gpucanary.compare_siblings({"a": {"model": "m", "stuck": True, "pp_tps": 2000.0}, "b": {"model": "m", "stuck": False, "pp_tps": 1000.0},
+                                       "c": {"model": "m", "stuck": False, "pp_tps": 900.0}}) == {"a": {"pp_pct": 200}, "b": {"pp_pct": 100}, "c": {"pp_pct": 90}}
+
+
+@pytest.mark.parametrize("bad", [{"sibling_speed_warn_pct": 0}, {"sibling_speed_warn_pct": 101}, {"sibling_speed_crit_pct": 80}, {"sibling_speed_warn_pct": 40, "sibling_speed_crit_pct": 50}])
+def test_sibling_speed_limits_are_checked(bad):
+    with pytest.raises(ValueError):
+        gpuhealth.parse_settings({"load_test": {**LOAD, **bad}})
+
+
 def test_bench_output_is_read_from_json_and_from_the_table():
     assert gpucanary.parse_bench("noise\n" + bench(562.5, 61.25) + "\n") == {"pp_tps": 562.5, "tg_tps": 61.25}
     table = "| model | size | params | backend | ngl | test | t/s |\n| x | 2 GiB | 4B | ROCm | 99 | pp4096 | 562.54 ± 1.20 |\n| x | 2 GiB | 4B | ROCm | 99 | tg128 | 61.10 ± 0.1 |\n"

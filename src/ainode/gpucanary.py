@@ -13,7 +13,7 @@ import statistics
 from dataclasses import dataclass
 from pathlib import Path
 
-_KEYS = {"image", "command", "volumes", "timeout_seconds", "at_start", "start_delay_seconds", "canary_min_pct", "baseline_file"}
+_KEYS = {"image", "command", "volumes", "timeout_seconds", "at_start", "start_delay_seconds", "canary_min_pct", "baseline_file", "sibling_speed_warn_pct", "sibling_speed_crit_pct"}
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,8 @@ class LoadTestSettings:
     at_start: bool = True                     # run once, a while after the node starts (a reboot of the machine included)
     start_delay_seconds: int = 60             # wait before that run: docker and the network need time after a boot
     canary_min_pct: int = 70                  # a prefill / generation speed under this % of the card's best is "slow"
+    sibling_speed_warn_pct: int = 75          # the cards of one model run the same job in one pass: a card under this % of the best of them (prefill or generation) is warn
+    sibling_speed_crit_pct: int = 50          # ... and under this % it is crit. They need no saved baseline, so the first run already tells a slow card from its siblings
     baseline_file: str = "gpu_canary.json"    # next to config.yaml; delete it to forget the best speeds (after a change of the model or of the power cap)
 
 
@@ -45,12 +47,14 @@ def parse_load_test(raw) -> LoadTestSettings | None:
     if not isinstance(volumes, list) or len(volumes) > 8 or any(not isinstance(v, str) or not re.fullmatch(r"/[^:\s]+:/[^:\s]+(:ro)?", v) for v in volumes):
         raise ValueError("gpu_health.load_test.volumes must be a list of /host/folder:/folder/in/container[:ro]")
     values: dict = {}
-    for key, low, high in (("timeout_seconds", 10, 900), ("start_delay_seconds", 0, 3600), ("canary_min_pct", 1, 100)):
+    for key, low, high in (("timeout_seconds", 10, 900), ("start_delay_seconds", 0, 3600), ("canary_min_pct", 1, 100), ("sibling_speed_warn_pct", 1, 100), ("sibling_speed_crit_pct", 1, 100)):
         if key in raw:
             v = raw[key]
             if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
                 raise ValueError(f"gpu_health.load_test.{key} must be a whole number between {low} and {high}")
             values[key] = v
+    if values.get("sibling_speed_crit_pct", 50) > values.get("sibling_speed_warn_pct", 75):
+        raise ValueError("gpu_health.load_test.sibling_speed_crit_pct must not be above sibling_speed_warn_pct")
     if "at_start" in raw:
         if not isinstance(raw["at_start"], bool):
             raise ValueError("gpu_health.load_test.at_start must be true or false")
@@ -97,6 +101,26 @@ def judge_samples(samples: list[dict], busy_min: int, clock_min: int, mem_min: i
            "mclk_pct_median": statistics.median(mem) if mem else None, "stuck": None}
     if len(loaded) >= need and core and mem:
         out["stuck"] = out["sclk_pct_median"] < clock_min or out["mclk_pct_median"] < mem_min
+    return out
+
+
+def compare_siblings(runs: dict[str, dict]) -> dict[str, dict]:
+    """The speed of each card of a model as a % of the best card of that model in the same pass: {address: {"pp_pct": .., "tg_pct": ..}}.
+    `runs` is {address: {"model": vendor:device, "stuck": bool | None, "pp_tps": .., "tg_tps": ..}}. A model with one card gives nothing (nobody to compare with); a card whose
+    clocks were found stuck is never the reference. The numbers come from this pass alone, so a card cannot be "the best by definition" because nothing was saved before."""
+    out: dict[str, dict] = {}
+    by_model: dict[str, list[str]] = {}
+    for address, r in runs.items():
+        if r.get("model") and any(k in r for k in ("pp_tps", "tg_tps")):
+            by_model.setdefault(r["model"], []).append(address)
+    for members in by_model.values():
+        if len(members) < 2:
+            continue
+        best = {k: max((runs[a][k] for a in members if k in runs[a] and runs[a].get("stuck") is not True), default=0) for k in ("pp_tps", "tg_tps")}
+        for a in members:
+            pct = {f"{k[:2]}_pct": round(100 * runs[a][k] / best[k]) for k in ("pp_tps", "tg_tps") if k in runs[a] and best[k]}
+            if pct:
+                out[a] = pct
     return out
 
 

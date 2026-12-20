@@ -382,13 +382,21 @@ class NodeService:
                     r = self.executor.run(argv, timeout=float(lt.timeout_seconds))
                     return r.ok, (r.stdout if r.ok else (r.stderr.strip() or f"exit code {r.returncode}"))
                 self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
-                results[address] = self.gpu_health.run_load_test(address, execute)
+                results[address] = self.gpu_health.run_load_test(address, execute, settle=False)
                 self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
-                r = results[address]
-                self.audit.record(source="node", action="gpu_load_test", args={"card": card, "address": address}, ok=bool(r["ok"] and not r["stuck"]),
-                                  error=None if r["ok"] and not r["stuck"] else (r["error"] or ("clocks stuck low under load" if r["stuck"] else "the card was not loaded")))
         finally:
             self._bench_lock.release()
+        self.gpu_health.settle_load_tests(list(results))             # the cards of one model are compared with each other, then the saved best speeds are raised
+        for card in sorted(self.config.gpus, key=int):
+            address = gpuhealth.address_of(self._sys, self.config.gpus[card])
+            r = results.get(address)
+            if r is None:
+                continue
+            lt_set = self.config.gpu_health.load_test
+            slow = min((r.get("vs_siblings_pct") or {"x": 100}).values()) < lt_set.sibling_speed_warn_pct
+            bad = not r["ok"] or bool(r["stuck"]) or slow
+            self.audit.record(source="node", action="gpu_load_test", args={"card": card, "address": address}, ok=not bad,
+                              error=None if not bad else (r["error"] or ("clocks stuck low under load" if r["stuck"] else f"slower than the same model in the same pass: {r.get('vs_siblings_pct')}" if slow else "the card was not loaded")))
         return results
 
     @action(Level.READ)
