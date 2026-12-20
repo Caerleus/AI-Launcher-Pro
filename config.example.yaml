@@ -113,7 +113,7 @@ health_interval_seconds: 2
 #   load_test:
 #     image: mi50-llama:rocm721
 #     command: [/app/llama-bench, -m, /models/small-model.gguf, -p, "4096", -n, "128", -ngl, "99", -r, "2", -o, json]    # the first word is the program, run instead of the image's entrypoint
-#     volumes: ["/mnt/models:/models:ro"]
+#     volumes: ["/mnt/models:/models:ro"]    # a model that is a symlink needs the folder it points to mounted too, at the same path (`/mnt/disk/models:/mnt/disk/models:ro`)
 #     timeout_seconds: 120
 #     at_start: true
 #     start_delay_seconds: 60

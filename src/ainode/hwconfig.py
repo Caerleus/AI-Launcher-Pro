@@ -27,6 +27,7 @@ END = "# END hardware"
 class Update:
     changed: bool
     added: list[str] = field(default_factory=list)      # new card numbers and what they are
+    updated: list[str] = field(default_factory=list)    # configured cards whose card node moved (the kernel renumbers /dev/dri/cardN when a card is moved or removed)
     kept: list[str] = field(default_factory=list)       # configured cards found on this machine, unchanged
     missing: list[str] = field(default_factory=list)    # configured cards not found here: kept in the file, never removed
     notes: list[str] = field(default_factory=list)      # cards seen but not used, and why
@@ -45,6 +46,23 @@ def _nvidia_index(entry):
     if isinstance(entry, dict) and entry.get("backend") == "nvidia":
         return entry.get("index")
     return None
+
+
+_CARD = re.compile(r"/dev/dri/card\d+")
+
+
+def _with_devices(entry, devices: list[str]):
+    return list(devices) if isinstance(entry, list) else {**entry, "devices": list(devices)}
+
+
+def _follow_card_node(entry, found: dict) -> str | None:
+    """A card is known by its render node, which keeps its number; its card node does not. When the card node written for it is not the one the machine has now, say what
+    changes (the entry is then rewritten by the caller); None when it is right, or when the entry names no card node (a card written without one stays without one)."""
+    now = found["card_node"]
+    old = [d for d in _devices(entry) if _CARD.fullmatch(d)]
+    if not now or not old or old == [now]:
+        return None
+    return f"{', '.join(old) or 'no card node'} -> {now} (render node {found['render_node']})"
 
 
 def plan(raw_gpus, found: list[dict]) -> tuple[dict, Update]:
@@ -79,7 +97,11 @@ def plan(raw_gpus, found: list[dict]) -> tuple[dict, Update]:
             devices = [*([g["card_node"]] if g["card_node"] else []), g["render_node"]]
             here.update(devices)
             if g["render_node"] in known_devices:
-                result.kept.append(f"{g['render_node']} ({label})")
+                key = next(k for k, e in gpus.items() if g["render_node"] in _devices(e))
+                moved = _follow_card_node(gpus[key], g)
+                (result.updated if moved else result.kept).append(f"{key}: {moved}" if moved else f"{g['render_node']} ({label})")
+                if moved:
+                    gpus[key] = _with_devices(gpus[key], [g["card_node"], g["render_node"], *[d for d in _devices(gpus[key]) if d != g["render_node"] and not _CARD.fullmatch(d)]])
                 continue
             gpus[str(next_key)] = {"backend": backend, "devices": devices}
             result.added.append(f"{next_key}: {backend} card {label}")
@@ -90,7 +112,7 @@ def plan(raw_gpus, found: list[dict]) -> tuple[dict, Update]:
         present = f"nvidia:{index}" in here if index is not None else any(d in here for d in _devices(entry))
         if not present:
             result.missing.append(f"{key}: {', '.join(_devices(entry)) or 'nvidia card ' + str(index)}")
-    result.changed = bool(result.added)
+    result.changed = bool(result.added or result.updated)
     return gpus, result
 
 
@@ -177,7 +199,7 @@ def detect_here() -> list[dict]:
 
 def describe(result: Update, dry_run: bool) -> str:
     lines = []
-    for title, items in (("Added", result.added), ("Kept", result.kept), ("Configured but not found on this machine (kept in the file)", result.missing), ("Seen but not used", result.notes)):
+    for title, items in (("Added", result.added), ("Card node moved (config.yaml follows it)", result.updated), ("Kept", result.kept), ("Configured but not found on this machine (kept in the file)", result.missing), ("Seen but not used", result.notes)):
         if items:
             lines.append(f"{title}:")
             lines += [f"  {i}" for i in items]

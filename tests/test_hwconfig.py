@@ -25,6 +25,40 @@ def test_a_card_a_preset_uses_keeps_its_number_and_a_new_card_gets_the_next():
     assert result.changed and result.kept and not result.missing
 
 
+def test_a_card_node_the_kernel_renumbered_is_followed_and_the_card_keeps_its_number():
+    raw = {"0": {"backend": "rocm", "devices": ["/dev/dri/card1", "/dev/dri/renderD128"]},
+           "1": {"backend": "rocm", "devices": ["/dev/dri/card0", "/dev/dri/renderD129"]}}      # card0 went away when a card was moved: the render nodes did not change
+    gpus, result = hwconfig.plan(raw, [amd("/dev/dri/renderD128", "/dev/dri/card1", pci="0000:0b:00.0"), amd("/dev/dri/renderD129", "/dev/dri/card2", pci="0000:43:00.0")])
+    assert gpus["0"] == raw["0"]                                                                # a card whose card node is right is not touched
+    assert gpus["1"] == {"backend": "rocm", "devices": ["/dev/dri/card2", "/dev/dri/renderD129"]}
+    assert result.changed and len(result.updated) == 1 and "card0 -> /dev/dri/card2" in result.updated[0] and len(result.kept) == 1
+    assert not result.missing and not result.added
+
+
+def test_a_card_node_is_followed_in_the_list_form_and_other_devices_are_kept():
+    gpus, result = hwconfig.plan({"0": ["/dev/dri/card0", "/dev/dri/renderD128", "/dev/kfd"]}, [amd("/dev/dri/renderD128", "/dev/dri/card3")])
+    assert gpus["0"] == ["/dev/dri/card3", "/dev/dri/renderD128", "/dev/kfd"]
+    assert result.changed
+
+
+def test_a_card_written_without_a_card_node_or_found_without_one_is_left_alone():
+    gpus, result = hwconfig.plan({"0": ["/dev/dri/renderD128"]}, [amd("/dev/dri/renderD128", "/dev/dri/card1")])
+    assert gpus["0"] == ["/dev/dri/renderD128"] and not result.changed                          # written without a card node: stays so
+    gpus2, result2 = hwconfig.plan({"0": ["/dev/dri/renderD128"]}, [amd("/dev/dri/renderD128")])
+    assert gpus2["0"] == ["/dev/dri/renderD128"] and not result2.changed
+
+
+def test_write_follows_a_moved_card_node_once_and_a_second_run_changes_nothing(tmp_path):
+    path = write_config(tmp_path, gpus={"0": {"backend": "rocm", "devices": ["/dev/dri/card0", "/dev/dri/renderD128"]}})
+    found = [amd("/dev/dri/renderD128", "/dev/dri/card2")]
+    first = hwconfig.write(path, found)
+    assert first.changed and first.updated and first.backup and first.backup.exists()
+    assert load_config(path).gpus["0"] == ("/dev/dri/card2", "/dev/dri/renderD128")
+    before = path.read_text(encoding="utf-8")
+    again = hwconfig.write(path, found)
+    assert not again.changed and again.backup is None and path.read_text(encoding="utf-8") == before
+
+
 def test_a_configured_card_that_is_gone_is_kept_and_reported_never_removed():
     gpus, result = hwconfig.plan({"0": ["/dev/dri/renderD128"], "1": ["/dev/dri/renderD130"]}, [amd("/dev/dri/renderD128")])
     assert "1" in gpus and gpus["1"] == ["/dev/dri/renderD130"]
