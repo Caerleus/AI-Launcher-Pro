@@ -59,6 +59,7 @@
   .spark path.area { fill: var(--accent); fill-opacity: .12; stroke: none; }
   .spark.warn path { stroke: var(--warn); } .spark.warn path.area { fill: var(--warn); }
   .spark.crit path { stroke: var(--crit); } .spark.crit path.area { fill: var(--crit); }
+  .spark path.range { fill: var(--accent); fill-opacity: .18; stroke: none; }
   .spark line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
   .curves { display: grid; gap: 4px 20px; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
   .note { font-size: .85rem; color: var(--muted); margin-top: 6px; }
@@ -183,7 +184,8 @@
     <section class="card"><h2>Inference</h2><div id="inference"></div></section>
     <section class="card stack" id="recipesCard"><h2>Recipes</h2><div id="recipesNote" class="note"></div>
       <div class="acts end"><button id="recOpen" type="button">Recipes</button></div></section>
-    <section class="card wide"><h2 id="curvesTitle">Curves</h2><div id="curves" class="curves"></div></section>
+    <section class="card wide"><h2 id="curvesTitle">Curves</h2><div id="curves" class="curves"></div>
+      <div class="acts"><button id="trendOpen" type="button">History and archive</button></div></section>
     <section class="card wide" id="logCard"><h2>Model log</h2>
       <div class="row"><select id="logPreset" aria-label="Preset whose log to show"></select><button id="logRefresh" type="button">Refresh log</button></div>
       <pre id="logOut" aria-live="off">Choose a preset.</pre></section>
@@ -229,6 +231,25 @@
     <div id="benchMsg" class="note" role="status" aria-live="polite"></div>
     <h2 class="after">History of tests</h2>
     <div id="benchHistory"></div>
+  </dialog>
+  <dialog id="trendDlg" class="popup" aria-labelledby="trendTitle">
+    <div class="row"><h2 id="trendTitle">How this machine changed over time</h2><button id="trendClose" type="button">Close</button></div>
+    <form id="trendForm" class="benchform">
+      <label>Readings <select id="trendWhat"><option value=".temp">Temperatures</option><option value=".load">Load</option><option value=".power">GPU power</option><option value=".vram_pct">Video memory</option><option value="fan:">Fans</option><option value="_tps">Model speed</option><option value="mem.pct">Memory</option><option value="disk:">Disks</option></select></label>
+      <label>One point per <select id="trendBy"><option value="hour">Hour</option><option value="day" selected>Day</option><option value="month">Month</option><option value="year">Year</option></select></label>
+      <label>From <input id="trendSince" type="date"></label>
+      <label>To <input id="trendUntil" type="date"></label>
+      <button class="primary" type="submit">Show</button>
+    </form>
+    <div id="trendNote" class="note" role="status" aria-live="polite"></div>
+    <div id="trendCurves" class="curves"></div>
+    <h2 class="after">Archive</h2>
+    <div class="note">Full audit logs and speed tests are kept here for good. Setting a file aside moves it into _to_delete: it is no longer read, and you delete it by hand.</div>
+    <div id="archiveMsg" class="note" role="status" aria-live="polite"></div>
+    <div id="archiveFiles"></div>
+    <h2 class="after">What was done and what failed</h2>
+    <label class="chpick"><input id="trendFailed" type="checkbox"> Only what failed</label>
+    <div id="trendCalls"></div>
   </dialog>
   <dialog id="disksDlg" class="popup" aria-labelledby="disksTitle">
     <div class="row"><h2 id="disksTitle">Models on disk</h2><button id="disksClose" type="button">Close</button></div>
@@ -905,6 +926,88 @@ async function benchRun(ev) {
 }
 $("benchOpen").addEventListener("click", () => { benchNote(""); $("bench").showModal(); showBench(); });
 $("benchClose").addEventListener("click", () => $("bench").close());
+
+// ── history and archive: the hourly summary (node_trend), the whole audit log (audit_history) and the files put away (archive_list) ──
+const TREND = { run: 0 };
+const TREND_UNIT = { temp: "°C", load: "%", power: "W", vram_pct: "%", pct: "%", duty: "%", rpm: "RPM", generated_tps: "tokens/s", prompt_tps: "tokens/s" };
+function trendName(key) {                                               // "gpu2.temp" -> "GPU 2", "fan:Front.rpm" -> "Front, RPM"
+  const dot = key.lastIndexOf("."), left = key.slice(0, dot), kind = key.slice(dot + 1);
+  if (/^gpu\d+$/.test(left)) return "GPU " + left.slice(3);
+  if (left.startsWith("fan:")) return left.slice(4) + (kind === "rpm" ? ", speed" : ", duty");
+  if (left.startsWith("model:")) return left.slice(6) + (kind === "prompt_tps" ? ", reading" : ", writing");
+  if (left.startsWith("disk:")) return "Disk " + left.slice(5);
+  return left === "cpu" ? "CPU" : left === "mem" ? "Memory used" : key;
+}
+function rangeSpark(s) {                                                // the average as a line inside the band from the lowest to the highest value
+  const top = Math.max(1, ...s.max.filter(v => v != null)) * 1.1, svg = spark(s.avg, "ok", top), n = s.avg.length - 1 || 1;
+  const x = i => (100 * i / n).toFixed(2), y = v => (29 - 28 * v / top).toFixed(2); let d = "", from = null;
+  for (let i = 0; i <= s.avg.length; i++) {
+    if (i < s.avg.length && s.avg[i] != null) { if (from == null) from = i; continue; }
+    if (from != null && i - from > 1) { d += "M"; for (let k = from; k < i; k++) d += (k > from ? "L" : "") + x(k) + " " + y(s.max[k]); for (let k = i - 1; k >= from; k--) d += "L" + x(k) + " " + y(s.min[k]); d += "Z"; }
+    from = null;
+  }
+  const area = svg.querySelector("path.area"); if (area) { area.setAttribute("class", "range"); area.setAttribute("d", d); }
+  return svg;
+}
+function trendCurve(key, s) {
+  const unit = " " + (TREND_UNIT[key.slice(key.lastIndexOf(".") + 1)] || ""), num = v => String(Math.round(v * 10) / 10), has = v => v.filter(x => x != null);
+  const box = el("div");
+  box.append(row(trendName(key), "latest average " + num(lastOf(s.avg)) + unit), rangeSpark(s), el("div", "note", "lowest " + num(Math.min(...has(s.min))) + ", highest " + num(Math.max(...has(s.max))) + unit));
+  return box;
+}
+function trendArgs() { const a = { by: $("trendBy").value }; if ($("trendSince").value) a.since = $("trendSince").value; if ($("trendUntil").value) a.until = $("trendUntil").value; return a; }
+async function showTrend() {
+  const run = ++TREND.run, box = $("trendCurves"), note = $("trendNote");
+  note.textContent = "Reading...";
+  const t = await safe("node_trend", { ...trendArgs(), series: $("trendWhat").value, limit: 400 });
+  if (run !== TREND.run) return;                                        // another choice was made meanwhile
+  note.textContent = "";
+  if (failed(box, t)) return;
+  if (!t.enabled) return fill(box, el("div", "none", "The hourly summary is off on this node (trend_file, history_interval_seconds)."));
+  const keys = Object.keys(t.series);
+  if (!keys.length) return fill(box, el("div", "none", t.total_periods ? "No such reading in this period." : "Nothing in this period yet: one line is written when an hour is over."));
+  const last = t.periods[t.periods.length - 1], text = p => p.replace("T", " ") + (p.length > 10 ? ":00" : "");
+  note.textContent = (t.periods.length === 1 ? "Only one " + t.by + " so far (" + text(last) + "): choose a shorter step to see a curve." : text(t.periods[0]) + " to " + text(last) + ". Line: average. Band: from the lowest to the highest value. Times with the node off are left out.")
+    + (t.total_periods > t.periods.length ? " Only the newest " + t.periods.length + " are shown." : "");
+  fill(box, ...keys.map(k => trendCurve(k, t.series[k])));
+  const seen = {}; t.cards.forEach(c => Object.entries(c.cards).forEach(([n, id]) => { if (id && (seen[n] || []).slice(-1)[0]?.id !== id) (seen[n] = seen[n] || []).push({ id, from: c.from }); }));
+  const moved = Object.entries(seen).filter(([, l]) => l.length > 1);     // a number that changed card: its curve is two machines' worth of history
+  if (moved.length && /^\.(temp|load|power|vram_pct)$/.test($("trendWhat").value)) box.append(el("div", "note", moved.map(([n, l]) => "GPU " + n + " changed card: " + l.map(c => c.id + " from " + when(c.from)).join(", ")).join(". ") + "."));
+}
+async function showCalls() {
+  const box = $("trendCalls"), args = trendArgs(); if (args.by === "hour") args.by = "day";
+  if (!box.childElementCount) fill(box, el("div", "none", "Reading the whole history..."));
+  if ($("trendFailed").checked) args.failed_only = true;
+  const h = await safe("audit_history", { ...args, limit: 1 });
+  if (failed(box, h)) return;
+  const rows = Object.entries(h.counts).reverse().flatMap(([period, kinds]) => Object.entries(kinds).sort((a, b) => b[1].failed - a[1].failed || b[1].calls - a[1].calls)
+    .map(([kind, c]) => [period, kind, c.calls, c.failed ? el("span", "tag crit", String(c.failed)) : "0"]));
+  fill(box, rows.length ? benchTable(["Period", "Action", "Calls", "Failed"], rows) : el("div", "none", "Nothing in this period."));
+}
+async function showArchive() {
+  const box = $("archiveFiles"), [a, info] = await Promise.all([safe("archive_list"), safe("node_info")]);
+  if (failed(box, a)) return;
+  const may = !!(info.ui_control && info.mode === "operational"), size = b => b >= 2 ** 30 ? gib(b) : b >= 2 ** 20 ? (b / 2 ** 20).toFixed(1) + " MiB" : Math.max(1, Math.round(b / 1024)) + " KiB";
+  const line = (f, last) => [f.file, f.from ? when(f.from) : NA, f.to ? when(f.to) : NA, size(f.size_bytes), last];
+  const aside = f => {
+    if (!may) return "kept";
+    const b = el("button", "", "Set aside"); b.type = "button"; b.setAttribute("aria-label", "Set aside " + f.file);
+    b.addEventListener("click", async () => {
+      await ctlRun("Set aside " + f.file, "Set aside " + f.file + "? What it holds, from " + (f.from ? when(f.from) : NA) + " to " + (f.to ? when(f.to) : NA) + ", " + (f.read ? "will no longer be found in the history" : "is a copy the node does not read") + ". The file is moved into _to_delete, not deleted.",
+        "archive_trash", { file: f.file, agreed: "confirmed by a person on the node's page" }, "archiveMsg");
+      showArchive(); showCalls();
+    });
+    return b;
+  };
+  const rows = [...a.files.map(f => line(f, aside(f))), ...a.set_aside.map(f => line(f, "in _to_delete"))];
+  fill(box, rows.length ? benchTable(["File", "From", "To", "Size", ""], rows) : el("div", "none", "The archive is empty: no file has been full yet."));
+}
+$("trendOpen").addEventListener("click", () => { ctlNote("", false, "archiveMsg"); $("trendDlg").showModal(); showTrend(); showCalls(); showArchive(); });
+$("trendClose").addEventListener("click", () => $("trendDlg").close());
+$("trendForm").addEventListener("submit", ev => { ev.preventDefault(); showTrend(); showCalls(); });
+$("trendWhat").addEventListener("change", showTrend);
+$("trendBy").addEventListener("change", () => { showTrend(); showCalls(); });
+$("trendFailed").addEventListener("change", showCalls);
 
 // ── the two windows opened by a button: models on disk, and the recipes (scrolled with the arrows, no scrollbar) ──
 $("disksOpen").addEventListener("click", () => { loadModelsDisk().catch(() => {}); $("disksDlg").showModal(); });

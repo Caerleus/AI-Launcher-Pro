@@ -52,6 +52,9 @@ def test_only_the_newest_rows_come_back_and_wrong_questions_are_refused(svc):
 def test_the_archive_is_listed_with_its_period(svc):
     out = svc.dispatch("archive_list", {}, "test")
     (f,) = out["files"]
+    assert f["read"] is True
+    (svc.config.archive_dir / "benchmarks.jsonl.bak-1").write_text("{}\n")
+    assert [x["read"] for x in svc.dispatch("archive_list", {}, "test")["files"]] == [True, False]
     assert f["file"] == "audit-0001-2026-11-30.jsonl" and f["from"].startswith("2026-11-18") and f["to"].startswith("2026-11-18") and out["total_bytes"] == f["size_bytes"] and out["set_aside"] == []
 
 

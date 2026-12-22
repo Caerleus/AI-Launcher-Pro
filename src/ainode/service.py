@@ -1160,13 +1160,16 @@ class NodeService:
 
     @action(Level.READ)
     def archive_list(self) -> dict:
-        """The archive of this node: `files` (full audit logs and speed tests moved out of the way, and copies the owner put there), each with its size and the first and last date in it,
+        """The archive of this node: `files` (full audit logs and speed tests moved out of the way, and copies the owner put there), each with its size, the first and last date in it and
+        `read` (false: a copy that `audit_history` and `benchmark_results` do not look into),
         `set_aside` (files given up with `archive_trash`, which the owner deletes by hand) and `total_bytes`. The node never deletes anything here."""
         folder = self.config.archive_dir
         try:
             files, aside = statefile.archive_files(folder), statefile.archive_files(folder / statefile.SET_ASIDE)
         except OSError as e:
             raise ActionFailed(f"cannot read the archive {folder}: {e.strerror or e}") from None
+        used = {p.name for log in (self.config.audit_log, self.config.benchmarks_file) for p in statefile.archived(log, folder)}
+        files = [{**f, "read": f["file"] in used} for f in files]
         return {"folder": str(folder), "files": files, "set_aside": aside, "total_bytes": sum(f["size_bytes"] for f in files + aside)}
 
     @action(Level.PRESET)
