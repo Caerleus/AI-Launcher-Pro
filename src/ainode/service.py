@@ -24,7 +24,8 @@ from typing import Any, Callable
 from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, gpuid, hardware, identity, inventory, winsys
-from .audit import AuditLog
+from .audit import PERIODS, AuditLog
+from . import statefile
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
@@ -1108,6 +1109,48 @@ class NodeService:
     def audit_tail(self, count: int = 50) -> list[dict]:
         """The last calls received by this node (any door), newest last."""
         return self.audit.tail(count)
+
+    @action(Level.READ)
+    def audit_history(self, since: str = "", until: str = "", action: str = "", contains: str = "", failed_only: bool = False, reads: bool = False, by: str = "month", limit: int = 50) -> dict:
+        """The whole history of this node, archive included, to see how the machine and its use changed over time: `counts` (per period and action: `calls`, `failed`) and the newest
+        `limit` `rows` that match (at most 500). `since` and `until` are dates, both included ("2026-12" or "2026-12-05"); `action` is one action (the results of its jobs too);
+        `contains` is a text to find in the line (a preset, an address, an error); `failed_only` keeps the errors; `by` is day, month or year. Calls that only read are left out
+        unless `reads` is true or `action` names one (a failed one is always there). It reads every file, so a long history takes a few seconds."""
+        if by not in PERIODS:
+            raise BadArguments(f"by must be one of: {', '.join(PERIODS)}")
+        for name, value in (("since", since), ("until", until)):
+            if value and not re.fullmatch(r"\d{4}(-\d\d(-\d\d(T\d\d(:\d\d)?)?)?)?", value):
+                raise BadArguments(f"{name} must be a date such as 2026-12 or 2026-12-05")
+        looks = {n for n, fn in self.actions().items() if self.level_of(fn) is Level.READ}
+        quiet = lambda row: bool(row.get("ok")) and row["action"] in looks             # noqa: E731
+        return self.audit.history(since=since, until=until, action=action, contains=contains, failed_only=failed_only, by=by, limit=limit,
+                                  skip=(lambda row: False) if reads or action else quiet)
+
+    @action(Level.READ)
+    def archive_list(self) -> dict:
+        """The archive of this node: `files` (full audit logs and speed tests moved out of the way, and copies the owner put there), each with its size and the first and last date in it,
+        `set_aside` (files given up with `archive_trash`, which the owner deletes by hand) and `total_bytes`. The node never deletes anything here."""
+        folder = self.config.archive_dir
+        try:
+            files, aside = statefile.archive_files(folder), statefile.archive_files(folder / statefile.SET_ASIDE)
+        except OSError as e:
+            raise ActionFailed(f"cannot read the archive {folder}: {e.strerror or e}") from None
+        return {"folder": str(folder), "files": files, "set_aside": aside, "total_bytes": sum(f["size_bytes"] for f in files + aside)}
+
+    @action(Level.PRESET)
+    def archive_trash(self, file: str, agreed: str) -> dict:
+        """Give up one file of the archive (a name from `archive_list`), ONLY after the human said yes to that file: first tell them what it holds and from when to when. `agreed` is what
+        they answered, in their words; it stays in the audit log. The file is MOVED into `_to_delete` inside the archive and is no longer read (its speed tests and calls disappear from
+        `benchmark_results` and `audit_history`); the owner deletes it by hand, or moves it back."""
+        if len(agreed.strip()) < 2:
+            raise BadArguments("agreed must be what the human answered when you asked about this file: ask first")
+        try:
+            target = statefile.set_aside(file, self.config.archive_dir)
+        except ValueError as e:
+            raise BadArguments(f"{e} (see archive_list)") from None
+        except OSError as e:
+            raise ActionFailed(f"cannot set {file} aside: {e.strerror or e}") from None
+        return {"file": file, "moved_to": str(target), "undo": f"mv '{target}' '{self.config.archive_dir}/'"}
 
     @action(Level.READ)
     def recipe_list(self) -> list[dict]:

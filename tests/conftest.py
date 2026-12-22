@@ -153,7 +153,7 @@ def make_service(tmp_path, hermetic_machine):
         cfg = load_config(write_config(tmp_path, **overrides))
         presets = load_presets(cfg.presets_dir)
         # the service reads /proc, /sys and /dev through these folders: empty ones unless a test builds a machine in them
-        return NodeService(cfg, presets, executor or FakeExecutor(), AuditLog(cfg.audit_log),
+        return NodeService(cfg, presets, executor or FakeExecutor(), AuditLog(cfg.audit_log, archive_dir=cfg.archive_dir),
                            health_probe=health, sleep=lambda s: None, profiles=load_profiles(cfg.profiles_dir, presets, cfg),
                            proc_root=hermetic_machine / "proc", sys_root=hermetic_machine / "sys", dev_root=hermetic_machine / "dev", host_root=hermetic_machine / "host",
                            **({"wol_sender": wol_sender} if wol_sender else {}), **({"http_reader": http_reader} if http_reader else {}), **({"http_poster": http_poster} if http_poster else {}))

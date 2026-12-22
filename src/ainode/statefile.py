@@ -13,6 +13,7 @@ from pathlib import Path
 
 PRIVATE = 0o600                                 # the node's own state: nobody else needs it
 READABLE = 0o644
+SET_ASIDE = "_to_delete"                         # inside the archive: files the owner agreed to give up and may delete by hand
 _BLOCK = 64 * 1024
 
 
@@ -49,12 +50,51 @@ def archive(path: Path | str, folder: Path | str) -> Path:
     """Move `path` into the archive as `<name>-<number>-<date>`, never over another file. Raises OSError."""
     path, folder = Path(path), Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    before = archived(path, folder)
-    n = int(before[-1].stem[len(path.stem) + 1:].split("-")[0]) + 1 if before else 1
+    before = [*archived(path, folder), *archived(path, folder / SET_ASIDE)]        # a number is never used twice: a file set aside can come back
+    n = max((int(p.stem[len(path.stem) + 1:].split("-")[0]) for p in before), default=0) + 1
     target = folder / f"{path.stem}-{n:04d}-{time.strftime('%Y-%m-%d')}{path.suffix}"
     if target.exists():
         raise FileExistsError(errno.EEXIST, "already in the archive", str(target))
     shutil.move(str(path), str(target))                      # the archive may be on another disk
+    return target
+
+
+def _row_time(line: str) -> str | None:
+    """When a line of a log was written: `ts` in the audit log, `time` in the speed tests."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    found = (row.get("ts") or row.get("time")) if isinstance(row, dict) else None
+    return found if isinstance(found, str) else None
+
+
+def describe(path: Path) -> dict:
+    """Name, size and the first and last date of a log, read from its two ends."""
+    with path.open(encoding="utf-8", errors="replace") as f:
+        first = f.readline()
+    return {"file": path.name, "size_bytes": path.stat().st_size, "from": _row_time(first), "to": next((t for x in reversed(last_lines(path, 5)) if (t := _row_time(x))), None)}
+
+
+def archive_files(folder: Path | str) -> list[dict]:
+    """What a folder of the archive holds, by name; files only, links left out."""
+    try:
+        return [describe(p) for p in sorted(Path(folder).iterdir()) if p.is_file() and not p.is_symlink()]
+    except FileNotFoundError:
+        return []
+
+
+def set_aside(name: str, folder: Path | str) -> Path:
+    """Move one file of the archive into its `_to_delete`: nothing is deleted, and moving it back undoes it. Raises ValueError for a name that is not a file there, OSError."""
+    folder = Path(folder)
+    source = folder / name
+    if not name or name != Path(name).name or name in (".", "..") or source.is_symlink() or not source.is_file():
+        raise ValueError(f"{name!r} is not a file of the archive")
+    target = folder / SET_ASIDE / name
+    target.parent.mkdir(exist_ok=True)
+    if target.exists():
+        raise FileExistsError(errno.EEXIST, "already set aside", str(target))
+    os.rename(source, target)
     return target
 
 

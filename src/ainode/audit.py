@@ -11,13 +11,16 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from pathlib import Path
+from typing import Callable, Iterator
 
 from .statefile import archive, archived, last_lines
 
 log = logging.getLogger(__name__)
 _SECRET_WORDS = ("token", "password", "secret", "key", "authorization")
 MAX_TAIL = 500
+PERIODS = {"day": 10, "month": 7, "year": 4}                # how much of a timestamp names the period
 
 
 def _redact(value):
@@ -89,3 +92,39 @@ class AuditLog:
             if isinstance(row, dict):
                 out.append(row)
         return out
+
+    def _every_line(self) -> Iterator[str]:
+        files = [*(archived(self.path, self.archive_dir) if self.archive_dir is not None else []), self.path]
+        for path in files:
+            try:
+                with path.open(encoding="utf-8", errors="replace") as f:
+                    yield from f
+            except FileNotFoundError:
+                continue
+
+    def history(self, *, since: str = "", until: str = "", action: str = "", contains: str = "", failed_only: bool = False, by: str = "month",
+                skip: Callable[[dict], bool] = lambda row: False, limit: int = 50) -> dict:
+        """The whole log, archive included: how many calls of each action in each period, and the newest rows that match. `since` and `until` are the beginning of a timestamp
+        ("2026-12", "2026-12-05"), both included; `action` also finds the results of its jobs ("preset_load_start" finds "preset_load_start.<job>")."""
+        counts: dict[str, dict[str, dict[str, int]]] = {}
+        rows: deque[dict] = deque(maxlen=max(1, min(limit, MAX_TAIL)))
+        matched, first, last = 0, None, None
+        needle = contains.lower()
+        for text in self._every_line():
+            if (action and action not in text) or (needle and needle not in text.lower()):      # cheap, before the line is read as JSON
+                continue
+            try:
+                row = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or not isinstance(ts := row.get("ts"), str) or not isinstance(name := row.get("action"), str):
+                continue
+            base = name.split(".")[0]
+            if ts[:len(since)] < since or (until and ts[:len(until)] > until) or (action and action not in (name, base)) or (failed_only and row.get("ok")) or skip(row):
+                continue
+            matched, first, last = matched + 1, first or ts, ts
+            entry = counts.setdefault(ts[:PERIODS[by]], {}).setdefault(f"{base} (job)" if row.get("source") == "job" else name, {"calls": 0, "failed": 0})
+            entry["calls"] += 1
+            entry["failed"] += not row.get("ok")
+            rows.append(row)
+        return {"matched": matched, "first": first, "last": last, "counts": counts, "rows": list(rows)}
