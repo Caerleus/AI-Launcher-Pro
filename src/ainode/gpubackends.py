@@ -8,16 +8,15 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Callable
 
-from . import hardware
+from . import gpuid, hardware
 from .config import NodeConfig
 from .executor import Executor
 
 GPU_LABEL = "ainode.gpus"           # set on nvidia containers: they hold no device files that show which cards they use
 NVIDIA_QUERY = ["nvidia-smi", "--query-gpu=index,memory.total,memory.used,temperature.gpu,utilization.gpu,power.draw",
                 "--format=csv,noheader,nounits"]
-ROCM_QUERY = ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--showtemp", "--showpower"]     # one call for memory, load, temperature, power
+ROCM_QUERY = ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--showtemp", "--showpower", "--showbus"]     # one call for memory, load, temperature, power and which card each row is
 _EMPTY = {"total_mb": None, "used_mb": None, "temperature_c": None, "utilization_pct": None, "power_w": None, "temperatures_c": None}
 
 
@@ -49,7 +48,7 @@ def _first_number(path: Path) -> int | None:
 def read_sysfs_gpu(sys_root: Path, devices: tuple[str, ...]) -> dict | None:
     """Memory, temperature, load and power of a card from /sys/class/drm/<device>/device, for the values the driver exposes (amdgpu does,
     others often do not). None when none of the devices has a sysfs entry; the value of anything missing is None."""
-    for dev in devices:
+    for dev in gpuid.render_first(devices):
         base = Path(sys_root) / "class/drm" / Path(dev).name / "device"
         if not base.is_dir():
             continue
@@ -120,8 +119,18 @@ class RocmBackend(GpuBackend):
         text = r.stdout + "\n" + r.stderr                       # the noise rocm-smi prints may be on either stream
         self.last_vram = hardware.parse_vram(text)
         table = hardware.parse_rocm_smi(text)
-        return {c: ({"available": True, **_EMPTY, **table[c]} if c in table
-                    else {"available": False, "reason": f"rocm-smi does not list GPU {c}", **_EMPTY}) for c in cards}
+        rows = hardware.parse_rocm_bus(text)
+        return {c: self._row(c, table, rows) for c in cards}
+
+    def _row(self, card: str, table: dict[str, dict], rows: dict[str, str]) -> dict:
+        """The row of one configured card, found by its PCI address: rocm-smi numbers the cards that are there, so with one taken out its numbers are not the ones of config.yaml."""
+        if not rows:                                            # an older rocm-smi that gives no bus: its number is all there is
+            number, name = card, f"GPU {card}"
+        elif (address := gpuid.address_of(self.sys_root, self.config.gpus[card])) is None:
+            return {"available": False, "reason": f"{', '.join(self.config.gpus[card])} matches no GPU of this machine", **_EMPTY}
+        else:
+            number, name = rows.get(address), address
+        return {"available": True, **_EMPTY, **table[number]} if number in table else {"available": False, "reason": f"rocm-smi does not list {name}", **_EMPTY}
 
     def doctor(self, cards):
         checks = []

@@ -4,6 +4,8 @@ from __future__ import annotations
 import fnmatch
 import re
 
+from .gpuid import normalise
+
 
 def parse_vram(text: str) -> dict[str, dict]:
     """`rocm-smi --showmeminfo vram` -> {"0": {"total_mb": ..., "used_mb": ...}}"""
@@ -15,7 +17,8 @@ def parse_vram(text: str) -> dict[str, dict]:
 
 _GPU_LINE = re.compile(r"^GPU\[(\d+)\]\s*:\s*(.*)$")
 _TEMP = re.compile(r"^Temperature \(Sensor (\w+)\) \(C\):\s*(\S+)")
-_POWER = re.compile(r"^Average Graphics Package Power \(W\):\s*(\S+)")
+_POWER = re.compile(r"^(?:Average|Current Socket) Graphics Package Power \(W\):\s*(\S+)")
+_BUS = re.compile(r"^PCI Bus:\s*(\S+)")
 _USE = re.compile(r"^GPU use \(%\):\s*(\S+)")
 
 
@@ -51,6 +54,15 @@ def parse_rocm_smi(text: str) -> dict[str, dict]:
         elif v := re.match(r"^VRAM Total( Used)? Memory \(B\):\s*(\d+)", rest):
             gpu(i)["used_mb" if v.group(1) else "total_mb"] = int(v.group(2)) // (1024 * 1024)
     return gpus
+
+
+def parse_rocm_bus(text: str) -> dict[str, str]:
+    """`rocm-smi --showbus` -> {"0000:0b:00.0": "0"}: which of rocm-smi's own numbers is the card at a PCI address. Empty when it does not say."""
+    out = {}
+    for raw in text.splitlines():
+        if (m := _GPU_LINE.match(raw.strip())) and (b := _BUS.match(m.group(2))) and (address := normalise(b.group(1))):
+            out[address] = m.group(1)
+    return out
 
 
 def _ignored(chip: str, label: str, patterns) -> bool:

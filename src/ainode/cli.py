@@ -465,10 +465,13 @@ def _gpu_health_command(a) -> int:
     """`ainode gpu-health`: the node's own check, run here so it works with the node stopped; the exit code (0 ok, 1 warn, 2 crit) is for scripts."""
     from . import gpuhealth
     try:
-        settings = load_config(a.config).gpu_health
+        cfg = load_config(a.config)
+        settings, base_dir = cfg.gpu_health, cfg.base_dir
     except ConfigError:
-        settings = gpuhealth.GpuHealthSettings()                      # no (valid) config yet: the defaults still answer
-    r = gpuhealth.GpuHealth(Path("/sys"), settings).report()
+        settings, base_dir = gpuhealth.GpuHealthSettings(), None      # no (valid) config yet: the defaults still answer
+    health = gpuhealth.GpuHealth(Path("/sys"), settings, base_dir=base_dir)
+    tested = health.load_saved()                                      # the load test is the running node's: this process only reads what it found
+    r = health.report()
     if a.json:
         import json
         print(json.dumps(r, indent=2, default=str))
@@ -485,6 +488,9 @@ def _gpu_health_command(a) -> int:
         for f in r["findings"]:
             if not f["address"]:                                                     # a configured card no GPU matches: it belongs to no card line above
                 print(f"{f['card']}  {f['level'].upper()}: {f['message']}")
+        if settings.load_test:
+            print("\nload test: " + (f"the node's last one, {time.strftime('%Y-%m-%d %H:%M', time.localtime(tested))}" if tested else "none saved yet (the node runs it after it starts)")
+                  + "".join(f"\n  {a}: not tested, {why}" for a, why in health.skipped.items()))
         print(f"\n{r['level'].upper()}: {len(r['findings'])} finding(s). {r['note']}")
     return {"ok": 0, "warn": 1, "crit": 2}[r["level"]]
 

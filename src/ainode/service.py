@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from pydantic import ValidationError, validate_call
 
-from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, hardware, identity, inventory, winsys
+from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, gpuid, hardware, identity, inventory, winsys
 from .audit import AuditLog
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
@@ -358,53 +358,65 @@ class NodeService:
             self.audit.record(source="node", action="gpu_load_test", args={}, ok=False, error=f"{type(e).__name__}: {e}")
 
     def run_gpu_load_test(self) -> dict[str, dict]:
-        """The load test, one card at a time, on the cards no model is using: starts the job of `gpu_health.load_test` the way a model is started, reads the clocks meanwhile and
+        """The load test, one card at a time, on the cards no model is using (no model can be loaded on the card being measured): starts the job of `gpu_health.load_test` the way a model is started, reads the clocks meanwhile and
         removes the container. Returns the result of each card by PCI address; the audit log gets one line per card."""
         lt = self.config.gpu_health.load_test
         if lt is None or self._win:
             return {}
-        if not self._bench_lock.acquire(blocking=False):      # a speed test is running: it would measure this one
-            return {}
+        addresses = {card: gpuid.address_of(self._sys, self.config.gpus[card]) for card in sorted(self.config.gpus, key=int) if self.config.spec_for(card).backend != "cpu"}
         results: dict[str, dict] = {}
-        untested: dict[str, str] = {}
-        try:
-            taken = {c for ci in self.launcher.containers(running_only=True) for c in ci.gpus}
-            for card in sorted(self.config.gpus, key=int):
-                spec = self.config.spec_for(card)
-                address = gpuhealth.address_of(self._sys, self.config.gpus[card])
-                if card not in taken and address is None and spec.backend != "cpu":         # a card nobody could test must not pass for a healthy one
-                    untested[card] = (f"config.yaml gpus '{card}' ({', '.join(self.config.gpus[card])}) matches no GPU of this machine, so the load test did not run on it: "
-                                      f"run `ainode hardware --config config.yaml --write`")
-                if card in taken or address is None or spec.backend == "cpu":
-                    continue
-                name = f"gpucheck-{card}"
-                workdir = [f"--workdir={posixpath.dirname(lt.command[0])}"] if lt.command[0].startswith("/") else []
-                argv = ["docker", "run", "--rm", f"--name={name}", "--network=none", *workdir, *self.launcher.gpu_args(spec.backend, (card,)),
-                        *[a for v in lt.volumes for a in ("--volume", v)], "--entrypoint", lt.command[0], lt.image, *lt.command[1:]]
-
-                def execute():
-                    r = self.executor.run(argv, timeout=float(lt.timeout_seconds))
-                    return r.ok, (r.stdout if r.ok else (r.stderr.strip() or f"exit code {r.returncode}"))
-                self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
-                results[address] = self.gpu_health.run_load_test(address, execute, settle=False)
-                self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
-        finally:
-            self._bench_lock.release()
+        untested: dict[str, str] = {}                         # config key -> why: a card nobody could test must not pass for a healthy one
+        skipped: dict[str, str] = {}                          # PCI address -> why it was left alone this time
+        if self._bench_lock.acquire(blocking=False):
+            try:
+                for card, address in addresses.items():
+                    try:
+                        with self.launcher.reserve(f"the GPU load test is running on card {card}: try again in a moment"):      # nobody loads a model on a card while it is measured
+                            taken = card in {c for ci in self.launcher.containers(running_only=True) for c in ci.gpus}             # asked again for each card: a model may have come since
+                            if taken and address:
+                                skipped[address] = "a model was using this card"
+                            elif not taken and address is None:
+                                untested[card] = (f"config.yaml gpus '{card}' ({', '.join(self.config.gpus[card])}) matches no GPU of this machine, so the load test did not run on it: "
+                                                  f"run `ainode hardware --config config.yaml --write`")
+                            elif address:
+                                results[address] = self._load_test_card(card, address, lt)
+                    except Busy as e:
+                        if address:
+                            skipped[address] = str(e)
+            finally:
+                self._bench_lock.release()
+        else:
+            skipped = {a: "a speed test was running" for a in addresses.values() if a}
         self.gpu_health.settle_load_tests(list(results))             # the cards of one model are compared with each other, then the saved best speeds are raised
-        self.gpu_health.set_untested(untested)
+        self.gpu_health.end_pass(untested, skipped)
         for card, why in untested.items():
             self.audit.record(source="node", action="gpu_load_test", args={"card": card, "address": None}, ok=False, error=why)
-        for card in sorted(self.config.gpus, key=int):
-            address = gpuhealth.address_of(self._sys, self.config.gpus[card])
+        for address, why in skipped.items():
+            self.audit.record(source="node", action="gpu_load_test", args={"address": address, "skipped": why}, ok=True)
+        for card, address in addresses.items():
             r = results.get(address)
             if r is None:
                 continue
-            lt_set = self.config.gpu_health.load_test
-            slow = min((r.get("vs_siblings_pct") or {"x": 100}).values()) < lt_set.sibling_speed_warn_pct
-            bad = not r["ok"] or bool(r["stuck"]) or slow
+            slow = min((r.get("vs_siblings_pct") or {"x": 100}).values()) < lt.sibling_speed_warn_pct
+            bad = not r["ok"] or bool(r["stuck"]) or slow or r["unknown"] == "not_loaded"
             self.audit.record(source="node", action="gpu_load_test", args={"card": card, "address": address}, ok=not bad,
                               error=None if not bad else (r["error"] or ("clocks stuck low under load" if r["stuck"] else f"slower than the same model in the same pass: {r.get('vs_siblings_pct')}" if slow else "the card was not loaded")))
         return results
+
+    def _load_test_card(self, card: str, address: str, lt) -> dict:
+        name = f"gpucheck-{card}"
+        workdir = [f"--workdir={posixpath.dirname(lt.command[0])}"] if lt.command[0].startswith("/") else []
+        argv = ["docker", "run", "--rm", f"--name={name}", "--network=none", *workdir, *self.launcher.gpu_args(self.config.spec_for(card).backend, (card,)),
+                *[a for v in lt.volumes for a in ("--volume", v)], "--entrypoint", lt.command[0], lt.image, *lt.command[1:]]
+
+        def execute():
+            r = self.executor.run(argv, timeout=float(lt.timeout_seconds))
+            return r.ok, (r.stdout if r.ok else (r.stderr.strip() or f"exit code {r.returncode}"))
+        self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
+        try:
+            return self.gpu_health.run_load_test(address, execute, settle=False)
+        finally:
+            self.executor.run(["docker", "rm", "-f", name], timeout=30.0)
 
     @action(Level.READ)
     def node_gpu_health(self, probe: bool = True) -> dict:
@@ -897,7 +909,7 @@ class NodeService:
         except LaunchError as e:
             raise ActionFailed(str(e)) from None
         if self.launcher._lock.locked():
-            raise BusyError("another load or stop is in progress")
+            raise BusyError(self.launcher.busy_message())
         image_id = engines_mod.local_images(self.executor).get(image, "")
         arch = out["architecture"]
         file_key = f"{preset.file}:{next((m['size_bytes'] for m in self.model_search()['models'] if m['path'] == file), 0)}"
@@ -1164,7 +1176,7 @@ class NodeService:
             result = hwconfig.write(self.config.config_file, found)
         except ConfigError as e:
             raise ActionFailed(str(e)) from None
-        return {"changed": result.changed, "added": result.added, "kept": result.kept, "missing": result.missing, "notes": result.notes,
+        return {"changed": result.changed, "added": result.added, "updated": result.updated, "kept": result.kept, "missing": result.missing, "notes": result.notes,
                 "backup": str(result.backup) if result.backup else None,
                 "note": ("Hardware updated in config.yaml. Restart the node for the change to apply, then reload this page." if result.changed
                          else "Hardware is already up to date: nothing changed.")}
@@ -1250,7 +1262,7 @@ class NodeService:
         except LaunchError as e:
             raise ActionFailed(str(e)) from None
         if self.launcher._lock.locked():
-            raise BusyError("another load or stop is in progress")
+            raise BusyError(self.launcher.busy_message())
         job = self.jobs.start("preset_load_start", lambda progress: self.launcher.load(plan, progress),
                               on_finish=lambda j: self.audit.record(source="job", action=f"preset_load_start.{j.id}", args={"preset": preset, "gpu": gpu},
                                                                     ok=j.error is None, error=j.error), start_now=False)
@@ -1384,7 +1396,7 @@ class NodeService:
         if self.launcher._lock.locked():
             for pid in added:
                 self.presets.pop(pid, None)
-            raise BusyError("another load or stop is in progress")
+            raise BusyError(self.launcher.busy_message())
 
         def work(progress):
             def on_step(i, plan, status, error):

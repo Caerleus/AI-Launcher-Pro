@@ -8,12 +8,13 @@ Nothing is installed and nothing is kept but one small file with the best speed 
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
 from dataclasses import dataclass
 from pathlib import Path
 
-_KEYS = {"image", "command", "volumes", "timeout_seconds", "at_start", "start_delay_seconds", "canary_min_pct", "baseline_file", "sibling_speed_warn_pct", "sibling_speed_crit_pct"}
+_KEYS = {"image", "command", "volumes", "timeout_seconds", "at_start", "start_delay_seconds", "canary_min_pct", "baseline_file", "sibling_speed_warn_pct", "sibling_speed_crit_pct", "results_file"}
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,7 @@ class LoadTestSettings:
     sibling_speed_warn_pct: int = 75          # the cards of one model run the same job in one pass: a card under this % of the best of them (prefill or generation) is warn
     sibling_speed_crit_pct: int = 50          # ... and under this % it is crit. They need no saved baseline, so the first run already tells a slow card from its siblings
     baseline_file: str = "gpu_canary.json"    # next to config.yaml; delete it to forget the best speeds (after a change of the model or of the power cap)
+    results_file: str = "gpu_load_test.json"  # next to config.yaml: the last pass, so `ainode gpu-health` can show what the running node found
 
 
 def parse_load_test(raw) -> LoadTestSettings | None:
@@ -59,10 +61,11 @@ def parse_load_test(raw) -> LoadTestSettings | None:
         if not isinstance(raw["at_start"], bool):
             raise ValueError("gpu_health.load_test.at_start must be true or false")
         values["at_start"] = raw["at_start"]
-    if "baseline_file" in raw:
-        if not isinstance(raw["baseline_file"], str) or not re.fullmatch(r"[\w.-]+", raw["baseline_file"]):
-            raise ValueError("gpu_health.load_test.baseline_file must be a file name (it is kept next to config.yaml)")
-        values["baseline_file"] = raw["baseline_file"]
+    for key in ("baseline_file", "results_file"):
+        if key in raw:
+            if not isinstance(raw[key], str) or not re.fullmatch(r"[\w.-]+", raw[key]):
+                raise ValueError(f"gpu_health.load_test.{key} must be a file name (it is kept next to config.yaml)")
+            values[key] = raw[key]
     return LoadTestSettings(image.strip(), tuple(command), tuple(volumes), **values)
 
 
@@ -93,14 +96,19 @@ def parse_bench(text: str) -> dict:
 
 def judge_samples(samples: list[dict], busy_min: int, clock_min: int, mem_min: int, need: int) -> dict:
     """What the clocks did while the job ran: `loaded` readings (busy at or over busy_min), the median core and memory clock as % of the top state, and `stuck`.
-    Fewer than `need` loaded readings means the job did not load the card, which is its own answer (`stuck` is None: not known)."""
+    `stuck` is None when it is not known, and `unknown` says why: `not_loaded` (fewer than `need` loaded readings: the job did not load the card) or `no_readings` (this driver gives
+    no load or no clocks at all, which says nothing about the card). A clock the driver does not give is left out of the judgement."""
     loaded = [s for s in samples if s.get("busy_pct") is not None and s["busy_pct"] >= busy_min]
     core = [s["sclk_pct"] for s in loaded if s.get("sclk_pct") is not None]
     mem = [s["mclk_pct"] for s in loaded if s.get("mclk_pct") is not None]
     out = {"readings": len(samples), "loaded": len(loaded), "sclk_pct_median": statistics.median(core) if core else None,
-           "mclk_pct_median": statistics.median(mem) if mem else None, "stuck": None}
-    if len(loaded) >= need and core and mem:
-        out["stuck"] = out["sclk_pct_median"] < clock_min or out["mclk_pct_median"] < mem_min
+           "mclk_pct_median": statistics.median(mem) if mem else None, "stuck": None, "unknown": None}
+    if samples and all(s.get("busy_pct") is None for s in samples) or loaded and not core and not mem:
+        out["unknown"] = "no_readings"
+    elif len(loaded) < need:
+        out["unknown"] = "not_loaded"
+    else:
+        out["stuck"] = any(median is not None and median < floor for median, floor in ((out["sclk_pct_median"], clock_min), (out["mclk_pct_median"], mem_min)))
     return out
 
 
@@ -124,8 +132,18 @@ def compare_siblings(runs: dict[str, dict]) -> dict[str, dict]:
     return out
 
 
+def write_json(path: Path, data) -> None:
+    """Through a temporary file and a rename, so a power cut leaves the old file or the new one. A failing write is ignored: these files are a convenience."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 class Baseline:
-    """The best prefill and generation speed each card (by PCI address) has shown, kept in a small JSON file; a file that cannot be read starts again empty."""
+    """The best prefill and generation speed each card has shown, by the card's `unique_id` (its PCI address when the driver gives none: a card that moves then starts again), kept in a small JSON file; a file that cannot be read starts again empty."""
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -136,19 +154,24 @@ class Baseline:
         except (OSError, ValueError, AttributeError, TypeError):
             self.best = {}
 
-    def compare(self, address: str, measured: dict) -> dict:
+    def compare(self, card: str, measured: dict) -> dict:
         """{"pp_pct": share of the best prefill speed, "tg_pct": the same for generation} for what was measured, against the best before this run."""
-        before = self.best.get(address, {})
+        before = self.best.get(card, {})
         return {f"{k[:2]}_pct": round(100 * measured[k] / before[k]) for k in ("pp_tps", "tg_tps") if k in measured and before.get(k)}
 
-    def remember(self, address: str, measured: dict) -> None:
+    def remember(self, card: str, measured: dict) -> None:
         """Raises the best speeds of a card that ran fine (never called for a stuck card, so a bad run cannot become the reference)."""
-        best = self.best.setdefault(address, {})
+        best = self.best.setdefault(card, {})
         for k in ("pp_tps", "tg_tps"):
             if k in measured and measured[k] > best.get(k, 0):
                 best[k] = measured[k]
+        self._save()
+
+    def forget_slot(self, address: str) -> None:
+        """Drops a best speed kept under a PCI address (older versions did): it may be of another card that was in that slot."""
+        if self.best.pop(address, None) is not None:
+            self._save()
+
+    def _save(self) -> None:
         if self.path:
-            try:
-                self.path.write_text(json.dumps(self.best, indent=1), encoding="utf-8")
-            except OSError:
-                pass            # the file is a convenience: a failing write never stops the node
+            write_json(self.path, self.best)

@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from .gpuid import device_address
+
 VENDORS = {"1002": "AMD", "8086": "Intel", "10de": "NVIDIA"}
 # vendor -> the backends that can drive it, best first (see docs/architecture.md, "GPU backends")
 BACKENDS = {"1002": ("rocm", "vulkan"), "8086": ("vulkan", "intel"), "10de": ("nvidia", "vulkan")}
@@ -33,18 +35,6 @@ def _hex4(text: str | None) -> str | None:
     return m.group(1).lower().zfill(4) if m else None
 
 
-def _pci_address(device: Path) -> str | None:
-    uevent = _read(device / "uevent") or ""
-    m = re.search(r"^PCI_SLOT_NAME=(\S+)$", uevent, re.M)
-    if m:
-        return m.group(1)
-    try:
-        name = device.resolve().name
-    except OSError:
-        return None
-    return name if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", name) else None
-
-
 def detect(sys: Path = Path("/sys"), dev: Path = Path("/dev")) -> list[dict]:
     """One entry per render node, in the order of the nodes. Fields: render_node, card_node, pci_address, vendor_id, device_id, vendor, driver,
     integrated (true only for an Intel GPU at 00:02.0, where Intel puts it; otherwise null = unknown), backends, suggested_backend, usable, reason."""
@@ -55,7 +45,7 @@ def detect(sys: Path = Path("/sys"), dev: Path = Path("/dev")) -> list[dict]:
         return []
     cards: dict[str, str] = {}                                  # PCI address -> card node
     for p in entries:
-        if re.fullmatch(r"card\d+", p.name) and (addr := _pci_address(p / "device")):
+        if re.fullmatch(r"card\d+", p.name) and (addr := device_address(p / "device")):
             cards.setdefault(addr, f"/dev/dri/{p.name}")
     has_kfd = (Path(dev) / "kfd").exists()
     out = []
@@ -66,7 +56,7 @@ def detect(sys: Path = Path("/sys"), dev: Path = Path("/dev")) -> list[dict]:
         vendor, did = _hex4(_read(device / "vendor")), _hex4(_read(device / "device"))
         if vendor is None or did is None:
             continue
-        addr = _pci_address(device)
+        addr = device_address(device)
         try:
             driver = (device / "driver").resolve().name if (device / "driver").exists() else None
         except OSError:

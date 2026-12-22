@@ -14,6 +14,7 @@ job the node runs on each idle card when it starts, which shows the clocks under
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -22,11 +23,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import pciemon
-from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_samples, parse_bench, parse_load_test
+from . import gpuid, pciemon
+from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_samples, parse_bench, parse_load_test, write_json
 
 PERF_LEVELS = ("auto", "low", "high", "manual", "profile_standard", "profile_min_sclk", "profile_min_mclk", "profile_peak")
-_ADDRESS = re.compile(r"(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _SETTING_KEYS = {"enabled", "clock_min_pct", "mem_clock_min_pct", "busy_min_pct", "confirm_samples", "sibling_pct", "probe_interval_seconds",
                  "history", "aer_warn", "expected", "load_test"}
 _EXPECTED_KEYS = {"power_cap_w", "perf_level", "link_speed", "link_width"}
@@ -58,10 +58,10 @@ class GpuHealthSettings:
 
 def normalise_address(text: str) -> str:
     """`43:00.0` and `0000:43:00.0` are the same card."""
-    t = str(text).strip().lower()
-    if not _ADDRESS.fullmatch(t):
+    address = gpuid.normalise(text)
+    if address is None:
         raise ValueError(f"'{text}' is not a PCI address (use 43:00.0 or 0000:43:00.0)")
-    return t if t.count(":") == 2 else f"0000:{t}"
+    return address
 
 
 def _gt(value) -> float:
@@ -100,7 +100,7 @@ def parse_settings(raw) -> GpuHealthSettings:
         raise ValueError("gpu_health.history must keep at least confirm_samples readings")
     expected: dict[str, Expected] = {}
     for addr, spec in (raw.get("expected") or {}).items():
-        if not isinstance(spec, dict) or (bad := sorted(set(spec) - _EXPECTED_KEYS)):
+        if not isinstance(spec, dict) or set(spec) - _EXPECTED_KEYS:
             raise ValueError(f"gpu_health.expected.{addr} must be a mapping with only {', '.join(sorted(_EXPECTED_KEYS))}")
         cap, level, speed, width = spec.get("power_cap_w"), spec.get("perf_level"), spec.get("link_speed"), spec.get("link_width")
         if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= 1000):
@@ -171,12 +171,22 @@ def read_card(base: Path) -> dict:
     default = next((w for h in hwmon if (w := _watts(h / "power1_cap_default")) is not None), None)
     cards = sorted(p.name for p in base.glob("drm/card[0-9]*"))
     clocks = {n: c for n in ("sclk", "mclk", "fclk") if (c := _clock(base, n)) is not None}
-    return {"address": base.name, "card": cards[0] if cards else None, "vendor": _read(base / "vendor"), "device": _read(base / "device"),
+    return {"address": base.name, "card": cards[0] if cards else None, "unique_id": gpuid.unique_id(base.parents[3], base.name), "vendor": _read(base / "vendor"), "device": _read(base / "device"),
             "busy_pct": _int(base / "gpu_busy_percent"), "clocks": clocks or None,
             "power": {"cap_w": cap, "default_w": default}, "perf_level": _read(base / "power_dpm_force_performance_level"),
             "profile": parse_profile(_read(base / "pp_power_profile_mode")),
-            "link": {"speed_gt": _gt_or_none(_read(base / "current_link_speed")), "max_speed_gt": _gt_or_none(_read(base / "max_link_speed")),
-                     "width": _int(base / "current_link_width"), "max_width": _int(base / "max_link_width")}}
+            "link": read_link(base)}
+
+
+def read_link(base: Path) -> dict:
+    """The link in the slot (not the one inside a card that carries its own switch) and the most it can be: the lower of what the card and the port it is plugged into can do."""
+    card, port = gpuid.slot_link(base)
+
+    def most(name: str, reader) -> float | int | None:
+        return min((v for d in (card, port) if d is not None and (v := reader(d / name)) is not None), default=None)
+    speed = lambda path: _gt_or_none(_read(path))                                    # noqa: E731
+    return {"device": card.name, "speed_gt": speed(card / "current_link_speed"), "max_speed_gt": most("max_link_speed", speed),
+            "width": _int(card / "current_link_width"), "max_width": most("max_link_width", _int)}
 
 
 def _gt_or_none(text: str | None) -> float | None:
@@ -198,20 +208,6 @@ def read_cards(sys: Path) -> list[dict]:
     return out
 
 
-def address_of(sys: Path, devices) -> str | None:
-    """The PCI address behind the device files a configured card hands to a container (`/dev/dri/card1` -> `0000:0b:00.0`), or None. The render node is read first: it keeps its number
-    when the kernel renumbers the `cardN` nodes, which an old entry of config.yaml would then point at another card or at none."""
-    for name in sorted((Path(dev).name for dev in devices), key=lambda n: not n.startswith("renderD")):
-        if name.startswith(("card", "renderD")):
-            try:
-                found = (Path(sys) / "class" / "drm" / name / "device").resolve().name
-            except OSError:
-                continue
-            if _ADDRESS.fullmatch(found):
-                return found if found.count(":") == 2 else f"0000:{found}"
-    return None
-
-
 # ── the judge ────────────────────────────────────────────────────────────────────────────────────
 class GpuHealth:
     """Keeps the last `history` readings of every card (from node_status and node_gpu_health calls) and judges them against the settings."""
@@ -221,6 +217,8 @@ class GpuHealth:
         lt = settings.load_test
         self.baseline = Baseline(Path(base_dir) / lt.baseline_file if base_dir and lt else None)
         self.load_results: dict[str, dict] = {}          # PCI address -> the last load test of that card (kept until the next one)
+        self.results_path = Path(base_dir) / lt.results_file if base_dir and lt else None
+        self.skipped: dict[str, str] = {}                # PCI address -> why the last pass left this card alone (a model was using it, a load was running)
         self.untested: dict[str, str] = {}               # entry of `gpus` in config.yaml -> why the last pass skipped it (its device files match no GPU of this machine)
         self._tap: tuple[str, list] | None = None         # (address, rows): every reading of that card while a load test runs, however long it takes
         self._hist: dict[str, deque] = {}
@@ -270,9 +268,9 @@ class GpuHealth:
         verdict = judge_samples(own, s.busy_min_pct, s.clock_min_pct, s.mem_clock_min_pct, s.confirm_samples)
         measured = parse_bench(text) if ok else {}
         base = self.sys / "bus" / "pci" / "devices" / address
-        result = {"at": self._clock(), "ok": ok, "model": f"{_read(base / 'vendor')}:{_read(base / 'device')}", **verdict, **measured,
+        result = {"at": self._clock(), "unique_id": gpuid.unique_id(self.sys, address), "ok": ok, "model": f"{_read(base / 'vendor')}:{_read(base / 'device')}", **verdict, **measured,
                   "error": None if ok else (text or "the job failed")[-300:]}
-        if ok and verdict["stuck"] is False and measured and (versus := self.baseline.compare(address, measured)):      # against the best before this run (nothing to compare with on the first run)
+        if ok and self._ran_fine(verdict) and measured and (versus := self.baseline.compare(self._baseline_key(address), measured)):      # against the best before this run (nothing to compare with on the first run)
             result["vs_best_pct"] = versus
         self.load_results[address] = result
         if settle:
@@ -289,12 +287,38 @@ class GpuHealth:
             if a in versus:
                 r["vs_siblings_pct"] = versus[a]
             slow = bool(lt) and min(versus.get(a, {"x": 100}).values()) < lt.sibling_speed_warn_pct
-            if r["stuck"] is False and not slow and any(k in r for k in ("pp_tps", "tg_tps")):
-                self.baseline.remember(a, {k: r[k] for k in ("pp_tps", "tg_tps") if k in r})
+            key = self._baseline_key(a)
+            if key != a:
+                self.baseline.forget_slot(a)
+            if self._ran_fine(r) and not slow and any(k in r for k in ("pp_tps", "tg_tps")):
+                self.baseline.remember(key, {k: r[k] for k in ("pp_tps", "tg_tps") if k in r})
 
-    def set_untested(self, untested: dict[str, str]) -> None:
-        """After a pass: the configured cards it could not test, with the reason. They stay reported until a later pass tests them."""
-        self.untested = dict(untested)
+    @staticmethod
+    def _ran_fine(verdict: dict) -> bool:
+        """Not stuck, or on a driver that gives no clocks to judge: its speed is still a measure of the card."""
+        return verdict["stuck"] is False or verdict["unknown"] == "no_readings"
+
+    def _baseline_key(self, address: str) -> str:
+        return gpuid.unique_id(self.sys, address) or address
+
+    def end_pass(self, untested: dict[str, str], skipped: dict[str, str]) -> None:
+        """After a pass: the configured cards that match no GPU (reported until a later pass tests them) and the cards left alone this time, each with the reason. The whole outcome is
+        saved for `ainode gpu-health`, which runs in a process of its own."""
+        self.untested, self.skipped = dict(untested), dict(skipped)
+        if self.results_path:
+            write_json(self.results_path, {"at": self._clock(), "results": self.load_results, "untested": self.untested, "skipped": self.skipped})
+
+    def load_saved(self) -> float | None:
+        """Takes over what the node's last pass found and returns when that was; None when there is none. The result of a card that is no longer in that slot is left out."""
+        try:
+            saved = json.loads(self.results_path.read_text(encoding="utf-8")) if self.results_path else {}
+            results = {str(a): r for a, r in saved["results"].items() if {"ok", "error", "stuck", "unknown", "loaded", "readings"} <= set(r)}
+            untested, skipped, at = dict(saved["untested"]), dict(saved["skipped"]), float(saved["at"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        self.load_results = {a: r for a, r in results.items() if r.get("unique_id") == gpuid.unique_id(self.sys, a)}
+        self.untested, self.skipped = untested, skipped
+        return at
 
     def _untested_findings(self) -> list[dict]:
         return [{"address": "", "card": f"gpus[{key}]", "level": "warn", "check": "load_test_not_run", "message": why} for key, why in self.untested.items()]
@@ -377,9 +401,9 @@ class GpuHealth:
         if not r["ok"]:
             add(a, "warn", "load_test_failed", f"the load test could not run: {r['error']}")
         elif r["stuck"]:
-            add(a, "crit", "load_test_stuck", f"under the load test ({r['loaded']} of {r['readings']} readings busy) the core clock stayed at {r['sclk_pct_median']:g}% and the memory clock at "
-                f"{r['mclk_pct_median']:g}% of the top state: the card runs at a fraction of its speed. Power the machine off completely (power cable out) and start it again")
-        elif r["stuck"] is None:
+            clocks = " and ".join(f"the {n} clock stayed at {r[k]:g}%" for n, k in (("core", "sclk_pct_median"), ("memory", "mclk_pct_median")) if r[k] is not None)
+            add(a, "crit", "load_test_stuck", f"under the load test ({r['loaded']} of {r['readings']} readings busy) {clocks} of the top state: the card runs at a fraction of its speed. Power the machine off completely (power cable out) and start it again")
+        elif r["unknown"] == "not_loaded":
             add(a, "warn", "load_test_not_loaded", f"the load test did not load the card ({r['loaded']} of {r['readings']} readings busy): its clocks could not be judged")
         lt = self.settings.load_test
         if r["stuck"] is not True and (sib := r.get("vs_siblings_pct")) and lt:        # a stuck card is already crit above
@@ -410,6 +434,7 @@ class GpuHealth:
         for c in cards:
             fs = sorted(found[c["address"]], key=lambda f: rank[f["level"]])
             gpus.append({**c, "level": fs[0]["level"] if fs else "ok", "findings": fs, "aer_since_start": self._aer_since_start(c["address"]), "load_test": self.load_results.get(c["address"]),
+                         "load_test_skipped": self.skipped.get(c["address"]),
                          "expected": vars(self.settings.expected[c["address"]]) if c["address"] in self.settings.expected else None})
             flat += [{"address": c["address"], "card": c["card"], **f} for f in fs]
         flat += self._untested_findings()

@@ -7,8 +7,9 @@ Cards that are not AMD, or machines without the compute driver, simply have no f
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
+
+from .gpuid import address_of
 
 
 def gfx_name(version: int) -> str | None:
@@ -50,21 +51,12 @@ def families_by_pci(sys: Path = Path("/sys")) -> dict[str, str]:
     return found
 
 
-def pci_of_node(node: str, sys: Path = Path("/sys")) -> str | None:
-    """The PCI address behind a /dev/dri node such as /dev/dri/renderD129, or None."""
-    device = Path(sys) / "class/drm" / os.path.basename(node) / "device"
-    try:
-        return os.path.basename(os.path.realpath(device)) if device.exists() else None
-    except OSError:
-        return None
-
-
 def cards(gpus: dict[str, tuple[str, ...]], sys: Path = Path("/sys")) -> dict[str, dict]:
     """{card key: {"pci": address|None, "family": gfx|None, "vram_bytes": int|None}} for the cards of config.yaml (`gpus`)."""
     families = families_by_pci(sys)
     out = {}
     for key, nodes in gpus.items():
-        pci = next((a for a in (pci_of_node(n, sys) for n in nodes) if a), None)
+        pci = address_of(sys, nodes)
         out[key] = {"pci": pci, "family": families.get(pci) if pci else None, "vram_bytes": vram_total(pci, sys) if pci else None}
     return out
 

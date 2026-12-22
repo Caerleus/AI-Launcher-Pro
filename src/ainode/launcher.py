@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 import posixpath
 import threading
+from contextlib import contextmanager
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import inventory
+from . import gpuid, inventory
 from .config import ConfigError, NodeConfig, url_host
 from .inventory import LEVELS
 from .engines import EngineStore
@@ -142,7 +143,23 @@ class Launcher:
         self._health = health
         self._sleep = sleep or time.sleep
         self._lock = threading.Lock()          # one load/stop at a time
+        self._held_for: str | None = None      # what holds the lock when it is not a load or a stop (reserve)
         self.engines = EngineStore(config.engines_file)      # where each image keeps llama-server, as the node registered it
+
+    def busy_message(self) -> str:
+        return self._held_for or "another load or stop is in progress"
+
+    @contextmanager
+    def reserve(self, why: str):
+        """Keep loads and stops out for a moment (the GPU load test, one card at a time); whoever asks meanwhile is told `why`. Raises Busy when one is running."""
+        if not self._lock.acquire(blocking=False):
+            raise Busy(self.busy_message())
+        self._held_for = why
+        try:
+            yield
+        finally:
+            self._held_for = None
+            self._lock.release()
 
     # ── planning (pure: nothing runs) ───────────────────────────────────────────────────────────
     def name_of(self, preset_id: str) -> str:
@@ -299,7 +316,7 @@ class Launcher:
             labelled = set(label.strip().split(","))
             used = tuple(k for k in sorted(self.config.gpus, key=int)
                          if (self.config.spec_for(k).backend == "nvidia" and k in labelled)
-                         or (self.config.spec_for(k).backend != "nvidia" and any(d in devices.split() for d in self.config.gpus[k])))
+                         or (self.config.spec_for(k).backend != "nvidia" and any(d in devices.split() for d in gpuid.identifying_nodes(self.config.gpus[k]))))
             used += ("cpu",) if "cpu" in labelled else ()
             out.append(ContainerInfo(name, pid, state, used, preset.port if preset else None))
         return out
@@ -328,7 +345,7 @@ class Launcher:
     # ── actions ─────────────────────────────────────────────────────────────────────────────────
     def load(self, plan: LoadPlan, progress: Callable[[str], None] = lambda phase: None) -> dict:
         if not self._lock.acquire(blocking=False):
-            raise Busy("another load or stop is in progress")
+            raise Busy(self.busy_message())
         try:
             return self._load_locked(plan, progress)
         finally:
@@ -339,7 +356,7 @@ class Launcher:
         """Load several plans one after the other under a single lock (nothing can slip in between).
         If a step fails, the containers started by THIS call are removed again; other GPUs are never touched."""
         if not self._lock.acquire(blocking=False):
-            raise Busy("another load or stop is in progress")
+            raise Busy(self.busy_message())
         try:
             self.check_images(plans)                               # every step's image, before the first step starts
             steps = [{"step": i, "preset": p.preset_id, "gpu": p.gpu, "status": "not_run"} for i, p in enumerate(plans, 1)]
@@ -434,7 +451,7 @@ class Launcher:
     def stop(self, preset_id: str) -> dict:
         self._require_known(preset_id)
         if not self._lock.acquire(blocking=False):
-            raise Busy("another load or stop is in progress")
+            raise Busy(self.busy_message())
         try:
             name = self.name_of(preset_id)
             if self._command_preset_of(name) is not None:
@@ -450,7 +467,7 @@ class Launcher:
     def stop_names(self, names: list[str]) -> dict:
         """Remove the named containers that exist (a profile stop). Under the same lock as a load."""
         if not self._lock.acquire(blocking=False):
-            raise Busy("another load or stop is in progress")
+            raise Busy(self.busy_message())
         try:
             existing = {c.name for c in self.containers()}
             stopped = [n for n in names if n in existing]

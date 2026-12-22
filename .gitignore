@@ -22,3 +22,5 @@ profiles/*.yaml
 *.key
 *.known
 pcie_errors.jsonl
+gpu_canary.json
+gpu_load_test.json

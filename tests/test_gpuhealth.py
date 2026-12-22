@@ -1,7 +1,7 @@
 """GPU health read from a sysfs tree built in a temporary folder: stuck clocks under load, idle cards left alone, declared values, siblings, node_status and the config block."""
 import pytest
 
-from ainode import gpuhealth
+from ainode import gpuhealth, gpuid
 from ainode.config import ConfigError, load_config
 
 from conftest import write_config
@@ -180,7 +180,7 @@ def test_the_cli_prints_the_finding_and_exits_with_the_level(tmp_path, capsys, m
     from ainode import cli
     make_gpu(tmp_path, sclk=808, mclk=350)
     real = gpuhealth.GpuHealth
-    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings: real(tmp_path, settings, sleep=lambda s: None))
+    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None: real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
     assert cli.main(["gpu-health", "--config", str(tmp_path / "missing.yaml")]) == 2
     out = capsys.readouterr().out
     assert "0000:43:00.0" in out and "CRIT" in out and "power the machine off completely" in out
@@ -403,9 +403,9 @@ def test_the_render_node_finds_the_card_when_the_kernel_renumbered_the_card_node
     link_drm(tmp_path, "card1", a)
     link_drm(tmp_path, "card2", b)                                       # config.yaml still says card1 for the card that is now card2
     link_drm(tmp_path, "renderD130", b)
-    assert gpuhealth.address_of(tmp_path, ["/dev/dri/card1", "/dev/dri/renderD130"]) == "0000:46:00.0"
-    assert gpuhealth.address_of(tmp_path, ["/dev/dri/card1"]) == "0000:0b:00.0"      # without a render node the card node still works, as before
-    assert gpuhealth.address_of(tmp_path, ["/dev/dri/card9", "/dev/dri/renderD131"]) is None
+    assert gpuid.address_of(tmp_path, ["/dev/dri/card1", "/dev/dri/renderD130"]) == "0000:46:00.0"
+    assert gpuid.address_of(tmp_path, ["/dev/dri/card1"]) == "0000:0b:00.0"      # without a render node the card node still works, as before
+    assert gpuid.address_of(tmp_path, ["/dev/dri/card9", "/dev/dri/renderD131"]) is None
 
 
 def test_a_configured_card_no_gpu_matches_is_reported_and_not_skipped_in_silence(make_service, hermetic_machine):
@@ -441,3 +441,142 @@ def test_a_node_without_a_load_test_runs_nothing(make_service):
     svc = make_service()
     assert svc.run_gpu_load_test() == {} and svc.executor.calls == []
     svc.start_gpu_health()                                               # no block: no timer, no error
+
+
+# ── a result belongs to a card, not to a slot ────────────────────────────────────────────────────
+HEALTHY, SLOW = "a25e416172e62690", "c30a40e1732c7312"
+
+
+def test_the_best_speed_follows_the_card_and_not_the_slot(tmp_path):
+    d = make_gpu(tmp_path, busy=0, sclk=808, mclk=350)
+    put(d / "unique_id", HEALTHY)
+    (tmp_path / "gpu_canary.json").write_text(json.dumps({"0000:43:00.0": {"pp_tps": 2000.0, "tg_tps": 200.0}}))     # kept by slot by an older version: whose is it?
+    h = loaded_health(tmp_path, base=tmp_path)
+    assert "vs_best_pct" not in h.run_load_test("0000:43:00.0", job(h, tmp_path, 1700, 1000, bench(1477, 120)))
+    assert json.loads((tmp_path / "gpu_canary.json").read_text()) == {HEALTHY: {"pp_tps": 1477.0, "tg_tps": 120.0}}
+    put(d / "unique_id", SLOW)                                             # the other card takes this slot
+    assert "vs_best_pct" not in h.run_load_test("0000:43:00.0", job(h, tmp_path, 1700, 1000, bench(998, 83)))
+    assert "canary_slow" not in checks(h.report(probe=False), "0000:43:00.0")
+
+
+def test_the_cli_shows_what_the_running_node_found(tmp_path, capsys, monkeypatch):
+    from ainode import cli
+    d = make_gpu(tmp_path, busy=0, sclk=808, mclk=350)
+    put(d / "unique_id", SLOW)
+    config = write_config(tmp_path, gpu_health={"load_test": LOAD, "probe_interval_seconds": 0})
+    h = loaded_health(tmp_path, base=config.parent)
+    h.run_load_test("0000:43:00.0", job(h, tmp_path, 808, 350, bench()))
+    h.end_pass({"1": "matches no GPU"}, {"0000:46:00.0": "a model was using this card"})
+    real = gpuhealth.GpuHealth
+    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None: real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
+    assert cli.main(["gpu-health", "--config", str(config)]) == 2
+    out = capsys.readouterr().out
+    assert "under the load test" in out and "gpus[1]  WARN: matches no GPU" in out and "0000:46:00.0: not tested, a model was using this card" in out
+    put(d / "unique_id", HEALTHY)                                          # another card is in that slot now: the old verdict is not its own
+    assert cli.main(["gpu-health", "--config", str(config)]) == 1
+    assert "under the load test" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("text", ["", "[]", "{}", '{"at": 1, "results": {"a": 3}, "untested": {}, "skipped": {}}', '{"at": 1, "results": {"a": {"ok": true}}, "untested": {}, "skipped": {}}'])
+def test_a_saved_pass_that_makes_no_sense_is_ignored(tmp_path, text):
+    make_gpu(tmp_path)
+    (tmp_path / "gpu_load_test.json").write_text(text)
+    h = loaded_health(tmp_path, base=tmp_path)
+    h.load_saved()
+    assert h.load_results == {} and h.report()["level"] == "ok"
+
+
+def test_the_link_is_the_one_in_the_slot_and_not_the_one_inside_the_card(tmp_path):
+    """The chain of an MI50 on PC3: root port (8 GT/s) > the card's bridge > the card's second bridge > the GPU, which always says 16 GT/s."""
+    real = tmp_path / "devices/pci0000:40"
+    chain = real / "0000:40:01.1/0000:41:00.0/0000:42:00.0/0000:43:00.0"
+    gpu = make_gpu(tmp_path, speed="16.0 GT/s PCIe")
+    put(gpu / "max_link_speed", "16.0 GT/s PCIe")
+    chain.parent.mkdir(parents=True)
+    gpu.rename(chain)
+    gpu.symlink_to(chain)
+
+    def link(folder, vendor, speed, top):
+        for name, value in (("vendor", vendor), ("class", "0x060400"), ("current_link_speed", f"{speed} GT/s PCIe"), ("max_link_speed", f"{top} GT/s PCIe"), ("current_link_width", 16), ("max_link_width", 16)):
+            put(folder / name, value)
+    link(chain.parents[0], "0x1002", "16.0", "16.0")
+    link(chain.parents[1], "0x1002", "8.0", "16.0")
+    link(chain.parents[2], "0x1022", "8.0", "8.0")
+    r = health(tmp_path).report()
+    assert r["level"] == "ok" and r["gpus"][0]["link"] == {"device": "0000:41:00.0", "speed_gt": 8.0, "max_speed_gt": 8.0, "width": 16, "max_width": 16}
+    put(chain.parents[1] / "current_link_speed", "5.0 GT/s PCIe")          # the slot falls to Gen2: the GPU's own file still says 16
+    assert checks(health(tmp_path).report(), "0000:43:00.0") == {"link_speed": "warn"}
+
+
+def test_a_driver_that_gives_no_clocks_is_not_called_a_card_that_was_not_loaded(tmp_path):
+    judge = lambda rows: gpucanary.judge_samples(rows, 90, 60, 60, 3)
+    assert judge([{"busy_pct": None, "sclk_pct": None, "mclk_pct": None}] * 5)["unknown"] == "no_readings"
+    assert judge([{"busy_pct": 99, "sclk_pct": None, "mclk_pct": None}] * 5)["unknown"] == "no_readings"
+    assert judge([{"busy_pct": 3, "sclk_pct": 50, "mclk_pct": 50}] * 5)["unknown"] == "not_loaded"
+    assert judge([{"busy_pct": 99, "sclk_pct": 100, "mclk_pct": None}] * 5)["stuck"] is False       # judged on the clock it has
+    assert judge([{"busy_pct": 99, "sclk_pct": 40, "mclk_pct": None}] * 5)["stuck"] is True
+    d = make_gpu(tmp_path)
+    for name in ("gpu_busy_percent", "pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk"):
+        (d / name).unlink()
+    h = loaded_health(tmp_path, base=tmp_path)
+    h.run_load_test("0000:43:00.0", lambda: (True, bench(500, 50)))
+    assert h.report(probe=False)["level"] == "ok" and h.baseline.best == {"0000:43:00.0": {"pp_tps": 500.0, "tg_tps": 50.0}}
+
+
+def two_card_node(make_service, sys, handler):
+    from conftest import FakeExecutor
+    for addr, card, render in (("0000:0b:00.0", "card1", "renderD128"), ("0000:43:00.0", "card2", "renderD129")):
+        d = make_gpu(sys, addr, card, busy=0, sclk=808, mclk=350)
+        put(d / "drm" / render / "dev", "226:128")
+        link_drm(sys, card, d), link_drm(sys, render, d)
+    return make_service(FakeExecutor(handler=handler), gpu_health={"load_test": LOAD, "probe_interval_seconds": 0})
+
+
+def test_a_model_that_arrives_during_the_pass_keeps_its_card(make_service, hermetic_machine):
+    from conftest import ok
+    tested, loaded = [], []
+
+    def docker(argv):
+        if argv[:2] == ("docker", "run"):
+            tested.append(next(a for a in argv if a.startswith("--name=")))
+            loaded.append(True)                                            # while the first card is measured a model starts on the second
+            return ok(argv, bench())
+        if argv[:2] == ("docker", "ps"):
+            return ok(argv, "ainode-m\n" if loaded else "")
+        if argv[:2] == ("docker", "inspect"):
+            return ok(argv, "/ainode-m|running|/dev/dri/renderD129 \n")
+        return None
+    svc = two_card_node(make_service, hermetic_machine / "sys", docker)
+    svc.run_gpu_load_test()
+    assert tested == ["--name=gpucheck-0"]
+    skipped = {g["address"]: g["load_test_skipped"] for g in svc.node_gpu_health(probe=False)["gpus"]}
+    assert skipped == {"0000:0b:00.0": None, "0000:43:00.0": "a model was using this card"}
+
+
+def test_no_model_is_loaded_on_a_card_while_it_is_measured_and_the_refusal_says_why(make_service, hermetic_machine):
+    from ainode.service import BusyError
+    from conftest import ok
+    refusals = []
+
+    def docker(argv):
+        if argv[:2] == ("docker", "run"):
+            with pytest.raises(BusyError) as e:
+                svc.dispatch("preset_load_start", {"preset": "example-model", "gpu": "0"}, "t")
+            refusals.append(str(e.value))
+            return ok(argv, bench())
+        return ok(argv, "") if argv[:2] == ("docker", "ps") else None
+    svc = two_card_node(make_service, hermetic_machine / "sys", docker)
+    svc.run_gpu_load_test()
+    assert len(refusals) == 2 and all("GPU load test is running" in r for r in refusals)
+    assert svc.launcher.busy_message() == "another load or stop is in progress" and not svc.launcher._lock.locked()      # free again
+
+
+@pytest.mark.parametrize("held", ["bench", "load"])
+def test_a_pass_that_could_not_run_says_so(make_service, hermetic_machine, held):
+    svc = two_card_node(make_service, hermetic_machine / "sys", lambda argv: None)
+    lock = svc._bench_lock if held == "bench" else svc.launcher._lock
+    with lock:
+        assert svc.run_gpu_load_test() == {}
+    why = {"bench": "a speed test was running", "load": "another load or stop is in progress"}[held]
+    assert {g["load_test_skipped"] for g in svc.node_gpu_health(probe=False)["gpus"]} == {why}
+    assert [l["args"]["skipped"] for l in svc.audit.tail(10) if l["action"] == "gpu_load_test"] == [why, why]
