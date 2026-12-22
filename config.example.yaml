@@ -6,8 +6,8 @@ port: 8700
 mode: operational          # read_only | operational (change it by hand on the machine, never remotely)
 presets_dir: presets          # the node's live preset files (ignored by git); copy examples/presets/example-model.yaml to start
 audit_log: audit.jsonl
-# audit_max_mb: 20             # past this size the audit log is set aside as audit.jsonl.1 (then .2 ...) and a new one starts; 0 = never
-# audit_keep_files: 5          # set-aside logs kept; the oldest is dropped
+# archive_dir: _archive        # full logs are moved here, numbered and dated; the node never deletes anything in it
+# audit_max_mb: 20             # past this size the audit log goes to the archive and a new one starts; 0 = never
 # network: private          # private (default) = the one private IPv4 address above.
 #                            any = a public or IPv6 address, or 0.0.0.0; the node REFUSES to start with `any` and no token.
 # trusted_networks: [100.64.0.0/10]   # networks YOU declare private, for example Tailscale. Addresses inside them are accepted as `bind`
@@ -162,6 +162,7 @@ health_interval_seconds: 2
 # share_peers:
 #   node_c: {address: 10.0.3.1, port: 8080, token_file: node_c.curl}
 # benchmarks_file: benchmarks.jsonl   # results of node_benchmark_start, one JSON line each
+# benchmarks_max_rows: 500            # past this many the file goes to archive_dir; benchmark_results goes on reading it there; 0 = never
 
 # Browsers you trusted on the web page (one entry per browser, only a hash of a secret; list or remove them with `ainode devices`).
 # devices_file: devices.json

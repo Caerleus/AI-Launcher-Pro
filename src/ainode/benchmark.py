@@ -3,6 +3,7 @@
 The test sends real requests to the model server (`/completion` with the prompt cache off, temperature 0) and reads the speeds the server itself measured
 (`timings`): prefill is how fast it reads the prompt, generation how fast it writes. Nothing is installed and nothing outside the model server is touched.
 Each result is one line of JSON in `benchmarks_file` (default benchmarks.jsonl next to config.yaml); a line that cannot be read is skipped, never fatal.
+No result is ever thrown away: a full file moves to the archive, and is still read from there.
 """
 from __future__ import annotations
 
@@ -13,10 +14,11 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .statefile import archive, archived
+
 FILLER = "The quick brown fox jumps over the lazy dog near the quiet river bank. "
 MAX_PROMPT_TOKENS, MAX_GENERATE_TOKENS, MAX_REPEATS = 32768, 1024, 5
 MIN_PROMPT_TOKENS = 16
-KEEP = 500                                  # results kept when the file is read back (the newest)
 STATS_ENV = "LLAMA_MOE_STATS_FILE"           # tandem writes its expert-cache counters to the file this variable names, about once a second
 SETTLE = 1.5                                # seconds to wait after a run so the engine has written its last counters
 
@@ -120,21 +122,33 @@ def cache_rate(before: tuple[int, int] | None, after: tuple[int, int] | None) ->
 class Results:
     """The JSON-lines file of past results."""
 
-    def __init__(self, path: Path, clock: Callable[[], float] = time.time):
-        self.path, self._clock = Path(path), clock
+    def __init__(self, path: Path, clock: Callable[[], float] = time.time, max_rows: int = 0, archive_dir: Path | None = None):
+        self.path, self._clock, self.max_rows, self.archive_dir = Path(path), clock, max_rows, archive_dir
         self._lock = threading.Lock()
 
     def add(self, record: dict) -> dict:
         record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self._clock())), **record}
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self.max_rows and self.archive_dir is not None and len(self._rows(self.path)) >= self.max_rows:
+                try:
+                    archive(self.path, self.archive_dir)
+                except OSError:
+                    pass                                     # it stays one longer file
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, separators=(",", ":")) + "\n")
         return record
 
     def read(self) -> list[dict]:
+        """Every result ever made here, oldest first: the archive, then the current file."""
+        with self._lock:                                     # not while the file is moving
+            files = [*(archived(self.path, self.archive_dir) if self.archive_dir is not None else []), self.path]
+            return [row for f in files for row in self._rows(f)]
+
+    @staticmethod
+    def _rows(path: Path) -> list[dict]:
         try:
-            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return []
         out = []
@@ -145,7 +159,7 @@ class Results:
                 continue
             if isinstance(row, dict) and "preset" in row:
                 out.append(row)
-        return out[-KEEP:]
+        return out
 
 
 def table(rows: list[dict]) -> list[dict]:

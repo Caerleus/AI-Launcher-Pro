@@ -70,6 +70,7 @@ class BusyError(ActionError):
 
 SHUTDOWN_BIN = "/usr/sbin/shutdown"
 SHUTDOWN_MESSAGE = "Shutdown-requested-by-ainode"
+SHUTDOWN_COMMAND = ["sudo", "-n", SHUTDOWN_BIN, "-h", "+1", SHUTDOWN_MESSAGE]
 SUSPEND_COMMAND = ["sudo", "-n", "/usr/bin/systemctl", "suspend"]         # install.sh allows exactly this (a test keeps the two equal)
 SUSPEND_DELAY_SECONDS = 5.0                                                # time to answer the caller before the machine goes to sleep
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -103,7 +104,7 @@ class NodeService:
         self._sizes = diskmon.SizeCache()
         self._http_get = http_reader
         self._http_post = http_poster
-        self.benchmarks = benchmark_mod.Results(config.benchmarks_file)
+        self.benchmarks = benchmark_mod.Results(config.benchmarks_file, max_rows=config.benchmarks_max_rows, archive_dir=config.archive_dir)
         self._bench_lock = threading.Lock()                 # one speed test at a time: two at once would measure each other
         interval = max(config.history_interval_seconds, 1)
         self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
@@ -841,7 +842,7 @@ class NodeService:
             errors.append(f"context {chosen} is more than the {trained} this model was trained for")
         ctype = cache or self.config.adhoc_cache_type
         pid = adhoc_id(row["file"])
-        taken = {p.port for k, p in self.presets.items() if k != pid}
+        taken = {p.port for k, p in self.presets.items() if k != pid} | {c.port for c in self.launcher.containers(running_only=True) if c.preset != pid}      # a model that outlived a restart has a port and no preset
         port = self.presets[pid].port if pid in self.presets else next((n for n in range(self.config.adhoc_port_start, 65536) if n not in taken), None)
         if port is None:
             raise ActionFailed("no free port from adhoc_port_start up")
@@ -1302,7 +1303,8 @@ class NodeService:
         """Speed test of a model that is ALREADY loaded: sends `repeats` real requests (a prompt of about `prompt_tokens` tokens, then `generate_tokens` written) and measures
         prefill (reading the prompt) and generation (writing), in tokens per second, as the model server itself reports them. Returns a job_id at once; follow it with job_result.
         The model must be idle (a busy one would be measured while it serves someone else), the prompt and the answer must fit in the context it was loaded with, and only one test
-        runs at a time. The result is also written to benchmarks.jsonl: `benchmark_results` compares presets. It uses the GPU for as long as it runs."""
+        runs at a time. The result is also written to benchmarks.jsonl: `benchmark_results` compares presets. It uses the GPU for as long as it runs.
+        `earlier` is the newest result of this same test (preset, cards and sizes), null when it was never made."""
         container = next((c for c in self.launcher.containers(running_only=True) if c.preset == preset and c.port is not None), None)
         if container is None:
             raise ActionFailed(f"preset {preset!r} is not loaded: load it first (preset_load_start)")
@@ -1342,7 +1344,9 @@ class NodeService:
             self._bench_lock.release()
             raise
         self._after_audit(job.launch)
-        return {"job_id": job.id, "state": "started"}
+        same = (preset, list(container.gpus), prompt_tokens, generate_tokens)
+        earlier = next((r for r in benchmark_mod.table(self.benchmarks.read()) if (r["preset"], r["gpus"], r["requested_prompt_tokens"], r["requested_generate_tokens"]) == same), None)
+        return {"job_id": job.id, "state": "started", "earlier": earlier}
 
     def _stats_file(self, container: str) -> str | None:
         """The file an engine writes its expert-cache counters to (the container's LLAMA_MOE_STATS_FILE, set by the preset), None when the container has none."""
@@ -1364,12 +1368,13 @@ class NodeService:
     @action(Level.READ)
     def benchmark_results(self, preset: str | None = None, limit: int = 20) -> dict:
         """The speed tests made on this node (newest last, at most `limit`, optionally only one `preset`) and `table`: the newest result for each preset / GPUs / prompt size,
-        sorted by prompt size and then by generation speed, so that two presets can be compared at a glance. Kept in benchmarks.jsonl; reads only."""
+        sorted by prompt size and then by generation speed, so that two presets can be compared at a glance. `total` is how many there are.
+        Kept in benchmarks.jsonl, and in the archive once that file is full: no result is ever dropped. Look here before a long test: it may already have been made. Reads only."""
         rows = self.benchmarks.read()
         if preset:
             rows = [r for r in rows if r.get("preset") == preset]
         limit = max(1, min(int(limit), 200))
-        return {"results": rows[-limit:], "table": benchmark_mod.table(rows)}
+        return {"results": rows[-limit:], "total": len(rows), "table": benchmark_mod.table(rows)}
 
     @action(Level.PRESET)
     def preset_stop(self, preset: str) -> dict:
@@ -1413,7 +1418,7 @@ class NodeService:
                     fitted.add(n)
                 learn[n] = (s.image, local.get(s.image, ""), out["architecture"], f"{preset.file}:{size}")
             self.launcher.check_images(plans)           # every step's image, before the first step starts
-        except (BadRequest, BadArguments, ActionFailed, LaunchError) as e:
+        except Exception as e:                          # whatever the reason (an image the owner did not allow too): the presets of the free steps go away again
             for pid in added:
                 self.presets.pop(pid, None)
             if isinstance(e, BadRequest):
@@ -1544,7 +1549,7 @@ class NodeService:
         """Level 3, the free shell: run one command line as the user the node runs as (bash -c on Linux, PowerShell on Windows) and wait for it (default 60 s, at most 600; start
         anything longer in the background and look at its output later). Works only when the owner turned shell access on with `ainode shell --enable` (he typed ACCETTO after reading the risks;
         `node_info.shell` says whether it is on and until when). The whole command is written to the audit log, then a second line with the exit code. Returns exit_code, stdout and stderr
-        (each cut to 20000 characters; `truncated` says so). No terminal: a program that asks a question gets no answer."""
+        (each cut to 20000 characters; `truncated` says so). At the timeout the command and everything it started are stopped, and what it had printed is returned with `timed_out`. No terminal: a program that asks a question gets no answer."""
         if not command.strip() or "\x00" in command or len(command) > 8000:
             raise BadArguments("command must be a non-empty line of at most 8000 characters")
         timeout = max(1, min(int(timeout_seconds), 600))
@@ -1562,12 +1567,12 @@ class NodeService:
 
     @action(Level.PRESET)
     def node_shutdown(self) -> dict:
-        """Stop the node's model containers, then power the machine off in one minute (cancel with node_shutdown_cancel)."""
-        stopped = self.launcher.stop_all()
+        """Power the machine off in one minute (cancel with node_shutdown_cancel) and stop the node's model containers now. When the machine refuses the shutdown, no model is stopped."""
         if not self._win and self.config.power == "systemd":
+            stopped = self.launcher.stop_all()
             return {**self._schedule_poweroff(), "stopped": stopped}
-        result = self._run(winsys.SHUTDOWN_COMMAND if self._win else ["sudo", "-n", SHUTDOWN_BIN, "-h", "+1", SHUTDOWN_MESSAGE])
-        return {**result, "stopped": stopped}
+        result = self._run(winsys.SHUTDOWN_COMMAND if self._win else SHUTDOWN_COMMAND)      # first: only the real call proves the rule (sudo-rs lists rules it then refuses), and a minute is left
+        return {**result, "stopped": self.launcher.stop_all()}
 
     def _schedule_poweroff(self) -> dict:
         """`power: systemd`: the same one minute, counted by this process, with no sudo. `systemctl poweroff` runs only if no cancel came first."""
@@ -1594,6 +1599,8 @@ class NodeService:
         if not self.config.suspend_enabled:
             raise PermissionDenied("suspend is off on this node (suspend_enabled in its config): some machines do not resume from sleep and need a power cut. "
                                    "Use node_shutdown and node_wake instead, or ask the owner to enable it after testing sleep and wake by hand")
+        if not self._win and self.config.power != "systemd":
+            self._require_sudo(SUSPEND_COMMAND)
         stopped = self.launcher.stop_all()
         paths = self._win.identity()["wake_paths"] if self._win else identity.collect(self.executor, Path(self._inventory_roots.get("sys", "/sys")))["wake_paths"]
 
@@ -1651,6 +1658,13 @@ class NodeService:
         if p is None:
             raise BadArguments(f"unknown profile '{profile_id}' (available: {', '.join(sorted(self.profiles)) or 'none'})")
         return p
+
+    def _require_sudo(self, command: list[str]) -> None:
+        """Asks sudo whether it would run `command`, without running it: the models are not stopped for a suspend that is then refused."""
+        r = self.executor.run(["sudo", "-n", "-l", *command[2:]])
+        if not r.ok:
+            raise ActionFailed(f"sudo does not allow {' '.join(command[2:4])} without a password, so nothing was stopped (`ainode doctor --prove-sudo` says what is missing): "
+                               f"{r.stderr.strip() or f'exit code {r.returncode}'}")
 
     def _run(self, argv: list[str]) -> dict:
         r = self.executor.run(argv)

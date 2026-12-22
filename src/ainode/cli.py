@@ -393,7 +393,7 @@ def _serve(config_path: str) -> int:
         print(f"ainode: WARNING {cfg.model_exposure_problem()}; the model servers have no authentication of their own", file=sys.stderr)
     if cfg.network == "any" and not cfg.tls:
         print("ainode: WARNING network: any without TLS, the token travels in clear text (set tls_cert and tls_key)", file=sys.stderr)
-    service = NodeService(cfg, presets, SubprocessExecutor(), AuditLog(cfg.audit_log, cfg.audit_max_mb * 1_000_000, cfg.audit_keep_files), profiles=profiles)
+    service = NodeService(cfg, presets, SubprocessExecutor(), AuditLog(cfg.audit_log, cfg.audit_max_mb * 1_000_000, cfg.archive_dir), profiles=profiles)
     if cfg.history_interval_seconds:
         from .history import Sampler
         Sampler(service.sample, service.history).start()                 # curves for the web page, in memory only

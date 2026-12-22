@@ -5,6 +5,8 @@ through an Executor, so tests swap in a fake and nothing else needs to be mocked
 """
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 from dataclasses import dataclass
 from typing import Protocol, Sequence
@@ -39,15 +41,58 @@ def check_argv(argv: Sequence[str]) -> tuple[str, ...]:
     return out
 
 
+KILL_GRACE = 5.0                                 # seconds to collect the last output of a command that was stopped
+
+
+def _text(data: bytes | None) -> str:
+    return (data or b"").decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _stop_tree(p: subprocess.Popen) -> None:
+    """Kill a command and everything it started (it leads a process group of its own; on Windows taskkill follows the children)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=KILL_GRACE)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass                                     # already gone, or run by root through sudo: not ours to stop
+
+
 class SubprocessExecutor:
     def run(self, argv: Sequence[str], timeout: float = 30.0) -> CommandResult:
         argv = check_argv(argv)
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, shell=False, stdin=subprocess.DEVNULL)
+            p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, shell=False, start_new_session=True)
         except FileNotFoundError:
             return CommandResult(argv, 127, "", f"command not found: {argv[0]}")
-        except subprocess.TimeoutExpired:
-            return CommandResult(argv, 124, "", f"timed out after {timeout:g}s")
         except OSError as e:                             # not executable, a folder, arguments too long ...: an answer like the others, never a crash of the caller
             return CommandResult(argv, 126, "", f"cannot run {argv[0]}: {e.strerror or e}")
-        return CommandResult(argv, p.returncode, p.stdout, p.stderr)
+        try:
+            out, err = p.communicate(timeout=timeout)
+            return CommandResult(argv, p.returncode, _text(out), _text(err))
+        except subprocess.TimeoutExpired as e:
+            return self._timed_out(p, argv, timeout, e)
+        except BaseException:                            # Ctrl-C in the CLI: the command is in a group of its own and did not get it
+            _stop_tree(p)
+            raise
+        finally:
+            for pipe in (p.stdout, p.stderr):
+                if pipe:
+                    pipe.close()
+
+    @staticmethod
+    def _timed_out(p: subprocess.Popen, argv: tuple[str, ...], timeout: float, e: subprocess.TimeoutExpired) -> CommandResult:
+        """What was printed until then is kept: it often says why the command was slow."""
+        out, err, code = e.output, e.stderr, p.poll()
+        if code is not None:                             # the command itself had ended: a program it left in the background was holding the output open, and goes on
+            note = f"finished, but a program left in the background kept the output open for {timeout:g}s: send its output to a file"
+        else:
+            note, code = f"timed out after {timeout:g}s", 124
+            _stop_tree(p)
+            try:
+                out, err = p.communicate(timeout=KILL_GRACE)
+            except subprocess.TimeoutExpired as late:    # something escaped the group and still holds the output
+                out, err = late.output, late.stderr
+        text = _text(err)
+        return CommandResult(argv, code, _text(out), text + ("\n" if text and not text.endswith("\n") else "") + note)

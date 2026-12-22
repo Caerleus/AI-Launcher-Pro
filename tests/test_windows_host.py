@@ -161,7 +161,7 @@ def test_windows_power_commands(win_service):
     ex.results[tuple(winsys.SHUTDOWN_COMMAND)] = CommandResult(tuple(winsys.SHUTDOWN_COMMAND), 0, "", "")
     ex.results[tuple(winsys.SHUTDOWN_CANCEL_COMMAND)] = CommandResult(tuple(winsys.SHUTDOWN_CANCEL_COMMAND), 0, "", "")
     assert svc.dispatch("node_shutdown", {}, "t")["done"] is True
-    assert ex.calls[-1] == tuple(winsys.SHUTDOWN_COMMAND)
+    assert tuple(winsys.SHUTDOWN_COMMAND) in ex.calls
     assert svc.dispatch("node_shutdown_cancel", {}, "t")["done"] is True
     assert ex.calls[-1] == tuple(winsys.SHUTDOWN_CANCEL_COMMAND)
     ex.results[tuple(winsys.SHUTDOWN_COMMAND)] = CommandResult(tuple(winsys.SHUTDOWN_COMMAND), 5, "", "Access is denied.(5)")

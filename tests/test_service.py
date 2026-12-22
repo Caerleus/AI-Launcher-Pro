@@ -28,7 +28,7 @@ def test_level_one_runs_the_exact_command_in_operational_mode(make_service):
     ex = FakeExecutor({SHUTDOWN: CommandResult(SHUTDOWN, 0, "Shutdown scheduled", "")})
     svc = make_service(ex)
     assert svc.dispatch("node_shutdown", {}, "test")["done"] is True
-    assert ex.calls[-1] == SHUTDOWN                                   # containers are looked at first, the shutdown comes last
+    assert ex.calls[0] == SHUTDOWN                                    # the shutdown first: when it is refused no model is stopped
 
 
 def test_failed_command_is_an_error(make_service):

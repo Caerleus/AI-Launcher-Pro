@@ -87,7 +87,7 @@ def test_a_benchmark_runs_as_a_job_and_the_result_is_kept(make_service):
     assert res["preset"] == "example-model" and res["prefill_tps"] == 900.5 and res["generation_tps"] == 42.25 and res["context"] == 4096 and res["gpus"]
     out = svc.dispatch("benchmark_results", {}, "t")
     assert len(out["results"]) == 1 and out["table"][0]["generation_tps"] == 42.25
-    assert svc.dispatch("benchmark_results", {"preset": "other"}, "t") == {"results": [], "table": []}
+    assert svc.dispatch("benchmark_results", {"preset": "other"}, "t") == {"results": [], "total": 0, "table": []}
 
 
 def test_a_preset_that_is_not_loaded_is_refused(make_service):

@@ -129,7 +129,7 @@ class Mode(str, Enum):
 # Home/office LAN ranges plus loopback (handy for development and tests).
 _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 
-_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "audit_keep_files", "token_sha256",
+_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "archive_dir", "benchmarks_max_rows", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
          "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
@@ -332,8 +332,9 @@ class NodeConfig:
     mode: Mode
     presets_dir: Path
     audit_log: Path
-    audit_max_mb: int = 20                       # the audit log is set aside (audit.jsonl.1, .2 ...) when it passes this size; 0 = never
-    audit_keep_files: int = 5                    # how many set-aside audit logs are kept; the oldest is dropped
+    archive_dir: Path = Path("_archive")         # where the audit log and the speed tests go when their file is full; the node never deletes anything there
+    audit_max_mb: int = 20                       # the audit log is moved to the archive when it passes this size; 0 = never
+    benchmarks_max_rows: int = 500               # the speed tests are moved to the archive (and still read from there) when their file has this many; 0 = never
     token_sha256: str | None = None
     container_prefix: str = "ainode-"           # containers are named <prefix><preset id>
     gpus: dict[str, tuple[str, ...]] = field(default_factory=dict)   # card key -> device files to give a container (empty for nvidia)
@@ -646,11 +647,14 @@ def load_config(path: str | Path) -> NodeConfig:
         history_name = None
     elif not isinstance(history_name, str):
         raise ConfigError("history_file must be a file name (default history.jsonl), or empty to keep the readings in memory only")
-    audit_max_mb, audit_keep = raw.get("audit_max_mb", 20), raw.get("audit_keep_files", 5)
+    audit_max_mb, bench_rows = raw.get("audit_max_mb", 20), raw.get("benchmarks_max_rows", 500)
     if isinstance(audit_max_mb, bool) or not isinstance(audit_max_mb, int) or not 0 <= audit_max_mb <= 10_000:
-        raise ConfigError("audit_max_mb must be a whole number of MB between 0 (never set aside) and 10000 (default 20)")
-    if isinstance(audit_keep, bool) or not isinstance(audit_keep, int) or not 1 <= audit_keep <= 100:
-        raise ConfigError("audit_keep_files must be a whole number between 1 and 100 (default 5)")
+        raise ConfigError("audit_max_mb must be a whole number of MB between 0 (never archived) and 10000 (default 20)")
+    if isinstance(bench_rows, bool) or not isinstance(bench_rows, int) or not 0 <= bench_rows <= 100_000:
+        raise ConfigError("benchmarks_max_rows must be a whole number between 0 (never archived) and 100000 (default 500)")
+    archive_dir = raw.get("archive_dir", "_archive")
+    if not isinstance(archive_dir, str) or not archive_dir.strip():
+        raise ConfigError("archive_dir must be the path of a folder (default _archive, next to config.yaml)")
     pcie_warn = raw.get("pcie_warn_per_hour", 20)
     if isinstance(pcie_warn, bool) or not isinstance(pcie_warn, int) or not 1 <= pcie_warn <= 100000:
         raise ConfigError("pcie_warn_per_hour must be a whole number of errors per hour between 1 and 100000 (default 20)")
@@ -871,7 +875,8 @@ def load_config(path: str | Path) -> NodeConfig:
         presets_dir=(base / raw.get("presets_dir", "presets")).resolve(),
         audit_log=(base / raw.get("audit_log", "audit.jsonl")).resolve(),
         audit_max_mb=audit_max_mb,
-        audit_keep_files=audit_keep,
+        archive_dir=(base / archive_dir).resolve(),
+        benchmarks_max_rows=bench_rows,
         token_sha256=token,
         container_prefix=prefix,
         gpus=parsed_gpus,

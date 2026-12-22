@@ -7,6 +7,7 @@ from ainode.service import BadArguments, BusyError, PermissionDenied, UnknownJob
 from ainode.gpubackends import ROCM_QUERY
 from conftest import FakeExecutor, ok
 from ainode.executor import CommandResult
+from ainode.launcher import CONTAINER_FORMAT
 
 VRAM = "GPU[0]\t\t: VRAM Total Memory (B): 17163091968\nGPU[0]\t\t: VRAM Total Used Memory (B): 1073741824\n"
 SENSORS = "fan1:  0 RPM\nedge:  +45.0°C\n"
@@ -20,7 +21,7 @@ def docker_ok(extra=None):
 
 def test_node_status_reports_containers_vram_sensors_and_alarms(make_service):
     names = ("docker", "ps", "-a", "--filter", "name=^ainode-", "--format", "{{.Names}}")
-    inspect = ("docker", "inspect", "--format", "{{.Name}}|{{.State.Status}}|{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}", "ainode-example-model")
+    inspect = ("docker", "inspect", "--format", CONTAINER_FORMAT, "ainode-example-model")
     ex = FakeExecutor(docker_ok({names: ok(names, "ainode-example-model\n"),
                                  inspect: ok(inspect, "/ainode-example-model|running|/dev/kfd /dev/dri/renderD128 \n"),
                                  tuple(ROCM_QUERY): ok(("rocm-smi",), VRAM),
@@ -51,15 +52,15 @@ def test_read_only_listings(make_service):
     assert svc.dispatch("node_gpu", {}, "t")["available"] is False
 
 
-def test_shutdown_stops_the_containers_first(make_service):
+def test_shutdown_is_accepted_before_the_containers_are_stopped(make_service):
     names = ("docker", "ps", "--filter", "name=^ainode-", "--format", "{{.Names}}")
-    inspect = ("docker", "inspect", "--format", "{{.Name}}|{{.State.Status}}|{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}", "ainode-example-model")
+    inspect = ("docker", "inspect", "--format", CONTAINER_FORMAT, "ainode-example-model")
     shutdown = ("sudo", "-n", "/usr/sbin/shutdown", "-h", "+1", "Shutdown-requested-by-ainode")
     ex = FakeExecutor({names: ok(names, "ainode-example-model\n"), inspect: ok(inspect, "/ainode-example-model|running|\n"),
                        ("docker", "rm", "-f", "ainode-example-model"): ok(("d",)), shutdown: ok(shutdown, "scheduled")})
     res = make_service(ex).dispatch("node_shutdown", {}, "t")
-    assert res["stopped"] == ["ainode-example-model"] and ex.calls[-1] == shutdown
-    assert ex.calls.index(("docker", "rm", "-f", "ainode-example-model")) < ex.calls.index(shutdown)
+    assert res["stopped"] == ["ainode-example-model"] and ex.calls[0] == shutdown
+    assert ex.calls.index(("docker", "rm", "-f", "ainode-example-model")) > 0
 
 
 def test_load_job_end_to_end_and_audit(make_service):

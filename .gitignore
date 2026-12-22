@@ -5,7 +5,7 @@ __pycache__/
 # local node state: never committed
 config.yaml
 audit.jsonl
-audit.jsonl.*
+_archive/
 history.jsonl
 benchmarks.jsonl
 model_hashes.json

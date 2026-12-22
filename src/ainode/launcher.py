@@ -44,6 +44,9 @@ class ImageUnavailable(LaunchError):
 
 ENGINE_BINARY = "/workspace/llama.cpp/build/bin/llama-server"
 ENGINE_WORKDIR = "/workspace/llama.cpp"
+# name | state | devices | port on this machine: the port comes from docker, so a model that outlived its preset (it was in the node's memory) still has one
+CONTAINER_FORMAT = ('{{.Name}}|{{.State.Status}}|{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}'
+                    '|{{with index .HostConfig.PortBindings "8080/tcp"}}{{(index . 0).HostPort}}{{end}}')
 
 
 @dataclass(frozen=True)
@@ -304,11 +307,13 @@ class Launcher:
         if not names:
             return out
         r = self.executor.run(["docker", "inspect", "--format",
-                               "{{.Name}}|{{.State.Status}}|{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}", *names])
+                               CONTAINER_FORMAT, *names])
         labels = self._gpu_labels(names)
         for line in r.stdout.splitlines() if r.ok else []:
             name, _, rest = line.partition("|")
             state, _, devices = rest.partition("|")
+            devices, _, published = devices.partition("|")
+            published = published.strip()
             name = name.lstrip("/")
             label = labels.get(name, "")
             pid = name.removeprefix(self.config.container_prefix)
@@ -318,7 +323,7 @@ class Launcher:
                          if (self.config.spec_for(k).backend == "nvidia" and k in labelled)
                          or (self.config.spec_for(k).backend != "nvidia" and any(d in devices.split() for d in gpuid.identifying_nodes(self.config.gpus[k]))))
             used += ("cpu",) if "cpu" in labelled else ()
-            out.append(ContainerInfo(name, pid, state, used, preset.port if preset else None))
+            out.append(ContainerInfo(name, pid, state, used, int(published) if published.isdigit() else preset.port if preset else None))
         return out
 
     def _command_containers(self) -> list[ContainerInfo]:
@@ -398,6 +403,7 @@ class Launcher:
         self.executor.run(["docker", "rm", "-f", plan.container])          # replace our own previous one, if any
         r = self.executor.run(plan.argv, timeout=120)
         if not r.ok:
+            self.executor.run(["docker", "rm", "-f", plan.container])      # docker leaves it created when only the start failed (a port in use, a card that is gone)
             raise LaunchError(f"could not start {plan.container}: {r.stderr.strip() or 'exit code ' + str(r.returncode)}")
         progress("waiting for the model to answer /health")
         host = self._probe_host()

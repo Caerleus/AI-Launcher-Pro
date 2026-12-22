@@ -6,7 +6,7 @@ import pytest
 
 from ainode.audit import AuditLog
 from ainode.config import ConfigError, load_config
-from ainode.statefile import last_lines, write_json, write_text
+from ainode.statefile import archive, archived, last_lines, write_json, write_text
 
 from conftest import FakeExecutor, ok, write_config
 
@@ -33,13 +33,33 @@ def test_a_line_cut_by_a_power_loss_hides_only_itself(tmp_path):
     assert names(again) == ["a0", "a1", "a2", "a3"]
 
 
-def test_the_log_is_set_aside_by_size_and_only_so_many_are_kept(tmp_path):
-    log = AuditLog(tmp_path / "audit.jsonl", max_bytes=400, keep=2)
+def test_a_full_log_goes_to_the_archive_and_nothing_is_ever_lost(tmp_path):
+    keep = tmp_path / "_archive"
+    log = AuditLog(tmp_path / "audit.jsonl", max_bytes=400, archive_dir=keep)
     fill(log, 0, 40)
-    files = sorted(p.name for p in tmp_path.iterdir())
-    assert files == ["audit.jsonl", "audit.jsonl.1", "audit.jsonl.2"] and all((tmp_path / f).stat().st_size < 600 for f in files)
-    assert names(log, 5) == [f"a{i}" for i in range(35, 40)]              # the tail goes on into the previous file
-    assert [json.loads(x)["action"] for x in (tmp_path / "audit.jsonl.1").read_text().splitlines()][-1] < names(log, 1)[0]
+    files = archived(log.path, keep)
+    assert len(files) > 5 and [f.name[:10] for f in files] == [f"audit-{n:04d}" for n in range(1, len(files) + 1)]
+    assert names(log, 5) == [f"a{i}" for i in range(35, 40)]              # the tail goes on into the archive
+    kept = [json.loads(x)["action"] for f in [*files, log.path] for x in f.read_text().splitlines()]
+    assert kept == [f"a{i}" for i in range(40)]
+
+
+def test_an_archive_that_cannot_be_used_does_not_stop_the_log(tmp_path):
+    (tmp_path / "_archive").write_text("a file is in the way")
+    log = AuditLog(tmp_path / "audit.jsonl", max_bytes=100, archive_dir=tmp_path / "_archive")
+    fill(log, 0, 5)
+    assert names(log) == [f"a{i}" for i in range(5)] and log.warnings() == []
+
+
+def test_archive_numbers_go_on_and_ignore_other_files(tmp_path):
+    keep, f = tmp_path / "a", tmp_path / "benchmarks.jsonl"
+    keep.mkdir()
+    for name in ("benchmarks-0009-2024-01-18.jsonl", "benchmarks-0002-2026-12-22.jsonl", "benchmarks.jsonl.bak-1", "audit-0050-2026-12-22.jsonl"):
+        (keep / name).write_text("x")
+    f.write_text("new")
+    made = archive(f, keep)                                               # the date of number 9 is wrong (no battery): the number decides
+    assert made.name.startswith("benchmarks-0010-") and made.read_text() == "new" and not f.exists()
+    assert [p.name[11:15] for p in archived(f, keep)] == ["0002", "0009", "0010"]
 
 
 def test_without_a_limit_nothing_is_set_aside(tmp_path):
@@ -89,9 +109,9 @@ def test_a_speed_test_is_not_blocked_for_ever_by_a_full_disk(make_service, monke
 
 
 def test_the_settings_are_read_and_checked(tmp_path):
-    cfg = load_config(write_config(tmp_path, audit_max_mb=0, audit_keep_files=2))
-    assert (cfg.audit_max_mb, cfg.audit_keep_files) == (0, 2)
-    for bad in ({"audit_max_mb": -1}, {"audit_max_mb": True}, {"audit_keep_files": 0}, {"audit_keep_files": "3"}):
+    cfg = load_config(write_config(tmp_path, audit_max_mb=0, benchmarks_max_rows=9, archive_dir="old"))
+    assert (cfg.audit_max_mb, cfg.benchmarks_max_rows, cfg.archive_dir) == (0, 9, (tmp_path / "old").resolve())
+    for bad in ({"audit_max_mb": -1}, {"audit_max_mb": True}, {"benchmarks_max_rows": -1}, {"benchmarks_max_rows": "3"}, {"archive_dir": ""}):
         with pytest.raises(ConfigError):
             load_config(write_config(tmp_path, **bad))
 
