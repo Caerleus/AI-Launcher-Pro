@@ -169,7 +169,7 @@ def test_the_critical_temperature_means_full_speed(tmp_path):
                                 "duty_min": 0, "duty_max": 30}]), str(root))
     f.take_over()
     state = f.cycle()
-    assert state["fans"][0]["duty_pct"] == 100 and state["alerts"][0]["level"] == "crit"      # even above the fan's own duty_max: the limit is for normal running
+    assert state["fans"][0]["duty_pct"] == 100 and state["alerts"][0]["level"] == "crit" and "gpu1 is at 96 C" in state["alerts"][0]["message"]      # even above the fan's own duty_max: the limit is for normal running
 
 
 def test_a_fan_told_to_run_that_stays_at_zero_rpm_is_reported_after_the_time(tmp_path):

@@ -19,6 +19,7 @@ from pathlib import Path
 import yaml
 
 from .gpuhealth import GpuHealthSettings, parse_settings as parse_gpu_health
+from .heat import HeatSettings, parse_settings as parse_gpu_heat
 
 
 class ConfigError(Exception):
@@ -131,7 +132,7 @@ _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "trend_file", "archive_dir", "benchmarks_max_rows", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
-         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
+         "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "gpu_heat", "alert_memory_hours", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
 _ENGINE_PATH = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")       # an absolute path inside a container; never a directory or the root
@@ -413,6 +414,8 @@ class NodeConfig:
     engine_scan_unlisted: bool = False           # true lets the node look inside any image on this machine, not only the ones a preset or recipe_images lists
     pcie_file: Path | None = None                # where the hourly PCIe error samples are kept so a restart finds them again (pcie_errors.jsonl); None = memory only
     gpu_health: GpuHealthSettings = field(default_factory=GpuHealthSettings)   # thresholds and declared values of the GPU health check (node_gpu_health); see gpuhealth.py
+    gpu_heat: HeatSettings = field(default_factory=HeatSettings)   # when a card is too hot, or hot with its own fan almost still; see heat.py
+    alert_memory_hours: int = 24                 # a critical alarm stays in node_status this long after it is over; 0 = only while it is there
     fans_state_file: Path | None = Path("/run/ainode-fans/state.json")   # the file the fan daemon (fans/ainode-fans) writes and the node reads; empty = do not read it
     fans_state_max_age_s: int = 60               # a daemon state older than this means the daemon has stopped (node_status warns)
     base_dir: Path = Path(".")                   # the folder of config.yaml (where service.log lives on Windows)
@@ -672,8 +675,12 @@ def load_config(path: str | Path) -> NodeConfig:
         raise ConfigError("pcie_file must be a file name (default pcie_errors.jsonl), or empty to keep the samples in memory only")
     try:
         gpu_health = parse_gpu_health(raw.get("gpu_health"))
+        gpu_heat = parse_gpu_heat(raw.get("gpu_heat"), map(str, gpus))
     except ValueError as e:
         raise ConfigError(str(e)) from None
+    alert_hours = raw.get("alert_memory_hours", 24)
+    if isinstance(alert_hours, bool) or not isinstance(alert_hours, int) or not 0 <= alert_hours <= 720:
+        raise ConfigError("alert_memory_hours must be a whole number of hours between 0 (off) and 720 (default 24)")
     fans_name = raw.get("fans_state_file", "/run/ainode-fans/state.json")
     if fans_name in (None, "", False):
         fans_name = None
@@ -935,6 +942,8 @@ def load_config(path: str | Path) -> NodeConfig:
         pcie_warn_per_hour=pcie_warn,
         pcie_file=(base / pcie_name).resolve() if pcie_name else None,
         gpu_health=gpu_health,
+        gpu_heat=gpu_heat,
+        alert_memory_hours=alert_hours,
         fans_state_file=Path(fans_name) if fans_name else None,
         fans_state_max_age_s=fans_age,
         adhoc_port_start=adhoc_port,

@@ -235,7 +235,7 @@
   <dialog id="trendDlg" class="popup" aria-labelledby="trendTitle">
     <div class="row"><h2 id="trendTitle">How this machine changed over time</h2><button id="trendClose" type="button">Close</button></div>
     <form id="trendForm" class="benchform">
-      <label>Readings <select id="trendWhat"><option value=".temp">Temperatures</option><option value=".load">Load</option><option value=".power">GPU power</option><option value=".vram_pct">Video memory</option><option value="fan:">Fans</option><option value="_tps">Model speed</option><option value="mem.pct">Memory</option><option value="disk:">Disks</option></select></label>
+      <label>Readings <select id="trendWhat"><option value=".temp">Temperatures</option><option value=".load">Load</option><option value=".power">GPU power</option><option value=".vram_pct">Video memory</option><option value="fan">Fans</option><option value="_tps">Model speed</option><option value="mem.pct">Memory</option><option value="disk:">Disks</option></select></label>
       <label>One point per <select id="trendBy"><option value="hour">Hour</option><option value="day" selected>Day</option><option value="month">Month</option><option value="year">Year</option></select></label>
       <label>From <input id="trendSince" type="date"></label>
       <label>To <input id="trendUntil" type="date"></label>
@@ -929,10 +929,10 @@ $("benchClose").addEventListener("click", () => $("bench").close());
 
 // ── history and archive: the hourly summary (node_trend), the whole audit log (audit_history) and the files put away (archive_list) ──
 const TREND = { run: 0 };
-const TREND_UNIT = { temp: "°C", load: "%", power: "W", vram_pct: "%", pct: "%", duty: "%", rpm: "RPM", generated_tps: "tokens/s", prompt_tps: "tokens/s" };
+const TREND_UNIT = { temp: "°C", load: "%", power: "W", vram_pct: "%", pct: "%", duty: "%", rpm: "RPM", fan: "%", generated_tps: "tokens/s", prompt_tps: "tokens/s" };
 function trendName(key) {                                               // "gpu2.temp" -> "GPU 2", "fan:Front.rpm" -> "Front, RPM"
   const dot = key.lastIndexOf("."), left = key.slice(0, dot), kind = key.slice(dot + 1);
-  if (/^gpu\d+$/.test(left)) return "GPU " + left.slice(3);
+  if (/^gpu\d+$/.test(left)) return "GPU " + left.slice(3) + (kind === "fan" ? ", own fan" : "");
   if (left.startsWith("fan:")) return left.slice(4) + (kind === "rpm" ? ", speed" : ", duty");
   if (left.startsWith("model:")) return left.slice(6) + (kind === "prompt_tps" ? ", reading" : ", writing");
   if (left.startsWith("disk:")) return "Disk " + left.slice(5);

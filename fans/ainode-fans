@@ -215,12 +215,13 @@ def next_duty(target, previous, step_up, step_down):
 
 def decide(fan, readings, previous, history, settings):
     """One fan, one cycle -> (duty %, why, alert level or None). `readings` = sensor name -> temperature or None; `history` = the fan's deque of recent hottest readings."""
-    temps = [readings[s] for s in fan["sensors"]]
-    if any(t is None for t in temps):
-        return settings["sensor_lost_duty_pct"], "a sensor cannot be read", "warn"
-    hottest = max(temps)
+    lost = [s for s in fan["sensors"] if readings[s] is None]
+    if lost:
+        return settings["sensor_lost_duty_pct"], f"{', '.join(lost)} cannot be read", "warn"
+    where = max(fan["sensors"], key=lambda s: readings[s])
+    hottest = readings[where]
     if hottest >= settings["critical_temp_c"]:
-        return 100, f"{hottest:.0f} C is at the critical temperature", "crit"
+        return 100, f"{where} is at {hottest:.0f} C, the critical temperature", "crit"
     history.append(hottest)
     average = sum(history) / len(history)
     target = min(max(duty_for(average, fan["curve"]), fan["duty_min"]), fan["duty_max"])

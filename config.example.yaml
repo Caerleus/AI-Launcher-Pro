@@ -93,6 +93,18 @@ health_interval_seconds: 2
 # history_file: history.jsonl
 # One line per hour with the lowest, average and highest value of each reading, kept for good (about 10 MB a year): node_trend reads it. Empty = none.
 # trend_file: trend.jsonl
+# Heat: a card at hot_c or more in hot_readings of the readings of the last window_s seconds is critical. fan_low_*: a card at that temperature while its own fan stays below that duty
+# for that long (a driver's automatic mode that lets it cook); it needs own_fan, the numbers in gpus: that have a fan of their own (a passive card reports a fan that is not there).
+# gpu_heat:
+#   hot_c: 90
+#   hot_readings: 3
+#   window_s: 600
+#   own_fan: []                 # for example ["0"]
+#   fan_low_temp_c: 70
+#   fan_low_duty_pct: 30
+#   fan_low_for_s: 60
+#   fan_low_crit_c: 85          # this hot with the fan low: critical, below: a warning
+# alert_memory_hours: 24        # a critical alarm stays in node_status this long after it is over; 0 = no
 # PCIe errors (AER): the node reads the kernel's counters of every device once an hour and keeps the samples in pcie_file (empty = memory only). A device
 # is "warn" from pcie_warn_per_hour correctable errors in the last hour (a few isolated ones are normal) and "crit" at any non-fatal or fatal error.
 # pcie_warn_per_hour: 20

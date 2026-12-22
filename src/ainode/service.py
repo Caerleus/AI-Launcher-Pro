@@ -25,7 +25,7 @@ from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, gpuid, hardware, identity, inventory, winsys
 from .audit import PERIODS, AuditLog
-from . import alerts, statefile, trend as trend_mod
+from . import alerts, heat, statefile, trend as trend_mod
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
@@ -117,6 +117,8 @@ class NodeService:
         self.caps = engines_mod.CapsStore(config.engine_caps_file)      # what the node found inside each image (version, backend, GPU families)
         self._scan_failed: dict[tuple[str, str], tuple[float, str]] = {}   # (image, image id) -> when a look inside it last failed, and why
         self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
+        self.heat = heat.HeatWatch(config.gpu_heat)
+        self.alarms = heat.AlertMemory(config.alert_memory_hours * 3600, config.gpu_heat.window_s, self._audit_alarm)
         self.fans = fansmon.FansReader(config.fans_state_file, config.fans_state_max_age_s)
         self.gpu_health = gpuhealth.GpuHealth(self._sys, config.gpu_health, sleep=sleep or time.sleep, base_dir=config.base_dir)       # reads the cards once now, at start-up
         self._last_counters: dict[str, dict] = {}
@@ -244,7 +246,8 @@ class NodeService:
     @action(Level.READ)
     def node_status(self) -> dict:
         """What is running now: model containers (GPU or cpu, port, state), video memory per GPU, temperatures and fans (with alarms), and `cpu`: temperature,
-        load, frequency, memory and swap, throttling, battery. `warnings` lists what needs attention (the CPU was throttled, ...) and `warnings_level` how much: ok, warn or crit (something cannot wait)."""
+        load, frequency, memory and swap, throttling, battery. `warnings` lists what needs attention (the CPU was throttled, ...) and `warnings_level` how much: ok, warn or crit (something cannot wait).
+        `recent_alerts`: the alarms of the last hours (a card too hot, a fan that stood still), also when they are over: `first` and `last` (seconds), `times`, the worst `text`, `now`."""
         docker = self.executor.run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=5.0 if self._win else 30.0)       # Docker Desktop without a daemon can hang
         containers = [{"name": c.name, "preset": c.preset, "state": c.state, "gpus": list(c.gpus), "port": c.port}
                       for c in self.launcher.containers()] if docker.ok else []
@@ -252,7 +255,7 @@ class NodeService:
         volumes = self._volumes() or []
         sensors = self.executor.run(["sensors"]) if not self._win else None            # lm-sensors does not exist on Windows (thermal zones are in `cpu`)
         cpu = self._win.cpu_status() if self._win else self.cpu_monitor.read()
-        warnings = [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *self.audit.warnings(),
+        warnings = [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *self.alarms.warnings(lambda key: key.startswith("gpu")), *self.audit.warnings(),
                     *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)]
         seen = hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None
         return {"docker_available": docker.ok, "containers": containers,
@@ -261,6 +264,7 @@ class NodeService:
                 "gpus_not_configured": self._gpus_not_configured(),       # cards the machine has that config.yaml does not use yet: shown, never enabled
                 "cpu": cpu,
                 "warnings": warnings,
+                "recent_alerts": self.alarms.recent(),
                 "warnings_level": alerts.level_of(warnings, seen["alarms"] if seen else ()),
                 "sensors": seen,
                 **({} if docker.ok else {"error": docker.stderr.strip() or f"docker exit code {docker.returncode}"})}
@@ -377,6 +381,35 @@ class NodeService:
         """PCIe error counters (AER) of every device that reports them: totals since boot, errors in the last hour and the last 24 hours, and a level (ok, warn from
         `pcie_warn_per_hour` correctable errors in an hour, crit for any non-fatal or fatal error), worst first. Sampled once an hour and kept in `pcie_file`. Reads only."""
         return self.pcie.report()
+
+    def _own_fan(self, card: str) -> dict:
+        """Duty and mode of the card's own fan, from the driver; only for the cards of gpu_heat.own_fan (a passive card shows a fan that is not there)."""
+        if card not in self.config.gpu_heat.own_fan or card not in self.config.gpus:
+            return {}
+        sys = Path(self._inventory_roots.get("sys", "/sys"))
+        address = gpuid.address_of(sys, self.config.gpus[card])
+        for h in sorted((sys / "bus/pci/devices" / address / "hwmon").glob("hwmon*")) if address else []:
+            try:
+                return {"fan_pct": round(int((h / "pwm1").read_text()) * 100 / 255, 1), "fan_auto": (h / "pwm1_enable").read_text().strip() == "2"}
+            except (OSError, ValueError):
+                continue
+        return {}
+
+    def _watch_alarms(self, cards: dict[str, dict], fans: dict) -> None:
+        """Part of every reading of the history: is a card too hot, has the fan daemon raised a critical alarm? Seen here, a peak of a few seconds is not missed."""
+        found = self.heat.judge(time.time(), cards)
+        if fans.get("available") and not fans.get("stale"):
+            found.update({f"fan:{a.get('fan')}": heat.Alarm("crit", f"fan daemon: {a['message']}") for a in fans.get("alerts") or [] if a.get("level") == "crit"})
+        self.alarms.see(found)
+
+    def _audit_alarm(self, event: dict, over: bool) -> None:
+        self.audit.record(source="node", action=heat.AUDIT_ACTION, args={k: v for k, v in event.items() if k != "open"}, ok=over, error=None if over else event["text"])
+
+    def restore_alarms(self) -> None:
+        """At node start: the alarms of the last hours come back from the audit log."""
+        if self.config.alert_memory_hours:
+            since = time.strftime("%Y-%m-%d", time.localtime(time.time() - self.config.alert_memory_hours * 3600))
+            self.alarms.restore(r["args"] for r in self.audit.history(since=since, action=heat.AUDIT_ACTION, limit=500)["rows"])
 
     def start_gpu_health(self) -> None:
         """At node start: the load test of gpu_health, once, `start_delay_seconds` later (docker and the network need time after a boot). Nothing happens without `gpu_health.load_test`."""
@@ -618,10 +651,14 @@ class NodeService:
         values: dict[str, Any] = {}
         self.pcie.poll()                                       # takes a sample only when an hour has passed since the last one
         gpus, _, _ = self._gpu_readings()
+        cards: dict[str, dict] = {}
         for g in gpus:
             if g.get("available") is False:
                 continue
             k = f"gpu{g['card']}"
+            own = self._own_fan(str(g["card"]))
+            cards[str(g["card"])] = {"temp_c": g.get("temperature_c"), **own}
+            values[f"{k}.fan"] = own.get("fan_pct")
             total, used = g.get("total_mb"), g.get("used_mb")
             values[f"{k}.load"], values[f"{k}.temp"], values[f"{k}.power"] = g.get("utilization_pct"), g.get("temperature_c"), g.get("power_w")
             values[f"{k}.vram_pct"] = round(100.0 * used / total, 1) if used is not None and total else None
@@ -634,6 +671,7 @@ class NodeService:
         mem = cpu.get("memory") or {}
         values["mem.pct"] = round(100.0 * mem["used_mb"] / mem["total_mb"], 1) if mem.get("used_mb") is not None and mem.get("total_mb") else None
         fans = self.fans.report()
+        self._watch_alarms(cards, fans)
         for f in fans.get("fans") or [] if fans.get("available") and not fans.get("stale") else []:
             values[f"fan:{f['name']}.duty"], values[f"fan:{f['name']}.rpm"] = f.get("duty_pct"), f.get("rpm")
         for v in self._volumes() or []:

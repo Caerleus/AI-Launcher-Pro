@@ -126,7 +126,7 @@ Loading a model can take minutes. `preset_load_start` returns `{"job_id": ..., "
 
 **Switching a model on a GPU**: just load the new preset on that GPU; the old container on it is removed for you. No separate stop is needed.
 
-**Is the machine healthy?**: `node_status` (`warnings_level` ok, warn or crit for the whole list of `warnings`; alarms, VRAM), `node_inventory` (IPv6 warning, interfaces), `node_gpu` for temperatures and power. Report alarms such as a fan at 0 RPM to the human without being asked.
+**Is the machine healthy?**: `node_status` (`warnings_level` ok, warn or crit for the whole list of `warnings`; `recent_alerts`, what went wrong in the last 24 hours even if it is over, such as a card that reached 90 C: tell the human before starting a heavy job; alarms, VRAM), `node_inventory` (IPv6 warning, interfaces), `node_gpu` for temperatures and power. Report alarms such as a fan at 0 RPM to the human without being asked.
 
 **Something failed**: read `error` from `job_result`, then `preset_log(preset)`. Do not retry the same load more than once without telling the human what you saw.
 
