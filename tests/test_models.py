@@ -3,7 +3,6 @@ import pytest
 
 from ainode.executor import SubprocessExecutor
 from ainode.models import MODEL_FILE, TRASH_DIR, scan
-from ainode.recipes import RecipeError
 from ainode.service import PermissionDenied
 
 from conftest import FakeExecutor, add_preset, prepare_presets

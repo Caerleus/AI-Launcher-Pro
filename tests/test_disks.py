@@ -1,6 +1,4 @@
 from ainode import diskmon
-from ainode.executor import CommandResult
-from ainode.service import NodeService
 
 from conftest import FakeExecutor, ok
 

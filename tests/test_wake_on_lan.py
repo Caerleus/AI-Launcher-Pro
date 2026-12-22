@@ -12,7 +12,6 @@ from starlette.testclient import TestClient
 from ainode import identity
 from ainode.cli import main, run_doctor
 from ainode.config import ConfigError, Peer, hash_token, load_config, parse_peers
-from ainode.executor import CommandResult
 from ainode.server import build_app
 from ainode.service import ActionFailed, BadArguments, PermissionDenied
 from ainode.wol import MacError, magic_packet, normalize_mac, send_magic_packet

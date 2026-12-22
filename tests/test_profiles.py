@@ -1,4 +1,3 @@
-import json
 
 import pytest
 import yaml
@@ -6,13 +5,12 @@ from starlette.testclient import TestClient
 
 from ainode.cli import main, run_doctor
 from ainode.config import load_config
-from ainode.executor import CommandResult
 from ainode.presets import load_presets
 from ainode.profiles import ProfileError, load_profiles
 from ainode.server import build_app
 from ainode.service import BadArguments, BusyError, PermissionDenied
 
-from conftest import GPUS, GPUS3, PORT, FakeDocker, FakeExecutor, add_preset, add_profile, ok, prepare_presets, write_config
+from conftest import GPUS, GPUS3, PORT, FakeDocker, FakeExecutor, add_preset, add_profile, prepare_presets, write_config
 
 @pytest.fixture
 def world(tmp_path, make_service):

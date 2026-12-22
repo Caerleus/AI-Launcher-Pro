@@ -1,17 +1,16 @@
 """Item 8b, the node's side: planning and applying the recipes that need root through the helper (the helper itself is in test_recipe_helper.py)."""
 import json
 import os
-from pathlib import Path
 
 import pytest
 
 from ainode import recipes
 from ainode.executor import CommandResult
-from ainode.service import ActionError, BadArguments, BusyError, PermissionDenied
+from ainode.service import BadArguments, PermissionDenied
 
 from conftest import FakeExecutor, ok
 from test_recipe_helper import DEBIAN, UBUNTU, Facts, helper
-from test_recipes import TOKEN, apply_and_wait, fail, plan, recipe_service
+from test_recipes import apply_and_wait, fail, plan, recipe_service
 
 HELPER = recipes.HELPER_PATH
 

@@ -1,5 +1,4 @@
 """Level 3, the free shell: off by default, needs a token and the typed word, can end by itself, is audited in full."""
-import json
 from datetime import datetime, timedelta
 
 import pytest
@@ -271,9 +270,9 @@ def test_the_page_turns_it_on_only_for_a_browser_the_owner_registered(tmp_path, 
 
 
 def test_the_risks_are_sent_while_the_shell_is_not_on(tmp_path):
-    cfg = load_config(write_config(tmp_path, token_sha256="x" * 64))
+    cfg = load_config(write_config(tmp_path, token_sha256="a" * 64))
     assert "SHELL ACCESS FOR AN AI" in shellaccess.describe(cfg)["risks"]
-    on = load_config(write_config(tmp_path, token_sha256="x" * 64, **shell_node(tmp_path)))
+    on = load_config(write_config(tmp_path, token_sha256="a" * 64, **shell_node(tmp_path)))
     assert "risks" not in shellaccess.describe(on)
 
 

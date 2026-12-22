@@ -5,7 +5,6 @@ import pytest
 
 from ainode import gpuarch
 from ainode.modelsearch import HeaderCache, search
-from ainode.executor import CommandResult
 from ainode.launcher import cards_for
 
 from conftest import FakeDocker, GPUS3, ok, write_config

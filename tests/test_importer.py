@@ -1,7 +1,5 @@
 from pathlib import Path
 
-import pytest
-import yaml
 
 from ainode import importer
 from ainode.cli import main

@@ -12,6 +12,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from .alerts import warning
 from .statefile import READABLE, write_text
 
 KINDS = ("correctable", "nonfatal", "fatal")
@@ -166,5 +167,5 @@ class AerTracker:
             if d["level"] == "ok":
                 continue
             what = "non-fatal/fatal PCIe errors" if d["level"] == "crit" else f"{d['last_hour']['correctable']} correctable PCIe errors in the last hour"
-            out.append(f"{d['kind']} {d['address']}: {what}")
+            out.append(warning(f"{d['kind']} {d['address']}: {what}", d["level"]))
         return out

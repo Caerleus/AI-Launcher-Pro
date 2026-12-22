@@ -21,7 +21,7 @@ from ainode.config import ConfigError, hash_token, load_config, url_host, valida
 from ainode.launcher import http_health
 from ainode.server import build_app
 
-from conftest import PORT, FakeExecutor, ok, write_config
+from conftest import PORT, FakeExecutor, write_config
 
 TOKEN = "s3cret-token"
 H = hash_token(TOKEN)

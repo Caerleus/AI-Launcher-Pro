@@ -21,6 +21,7 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 | `executor.py` | The only place that runs commands: argument lists, never a shell. Tests swap in a fake |
 | `permissions.py` | Levels (0 read, 1 preset, 2 recipe) and modes (`read_only`, `operational`) |
 | `audit.py` | Append-only JSON lines of every call; secrets are masked; moved to `archive_dir` by size (`audit_max_mb`); a line that cannot be written goes to the node's log and `node_status` warns |
+| `alerts.py` | Which warnings cannot wait (`Critical`), said by what found them; `node_status.warnings_level` |
 | `trend.py` | One line per hour (lowest, average, highest of each reading, and which card was behind each GPU number), kept for good in `trend_file` |
 | `statefile.py` | The one way the small state files are written (temporary file and rename) and the end of a log is read; the archive (`archive_dir`), where full logs are moved and never deleted |
 | `presets.py` | One validated YAML file per model; launch arguments come only from here |

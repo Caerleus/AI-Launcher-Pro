@@ -100,8 +100,7 @@ class Sampler:
 
     def __init__(self, read: Callable[[], dict], history: History, sleep: Callable[[float], None] | None = None):
         self.read, self.history = read, history
-        self._stop = threading.Event()
-        self._sleep = sleep
+        self._sleep = sleep or time.sleep
         self._thread: threading.Thread | None = None
 
     def step(self) -> None:
@@ -116,13 +115,7 @@ class Sampler:
         self._thread = threading.Thread(target=self._run, name="ainode-history", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
-        self._stop.set()
-
     def _run(self) -> None:
-        while not self._stop.is_set():
+        while True:
             self.step()
-            if self._sleep:
-                self._sleep(self.history.interval)
-            else:
-                self._stop.wait(self.history.interval)
+            self._sleep(self.history.interval)

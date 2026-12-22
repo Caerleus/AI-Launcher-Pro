@@ -18,6 +18,8 @@ import threading
 import time
 import urllib.request
 
+from .config import url_host
+
 log = logging.getLogger("ainode.watchdog")
 
 LOG_BYTES = 1_000_000
@@ -28,8 +30,8 @@ PROBE_TIMEOUT = 5.0
 
 def probe_url(bind: str, port: int, tls: bool) -> str:
     """The address the node answers on from this machine (a wildcard bind is reached through the loopback)."""
-    host = "127.0.0.1" if bind in ("0.0.0.0", "", "::") else bind
-    return f"{'https' if tls else 'http'}://{host}:{port}/health"
+    host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
+    return f"{'https' if tls else 'http'}://{url_host(host)}:{port}/health"
 
 
 def log_config(base: dict, path) -> dict:
@@ -53,7 +55,6 @@ class Watchdog(threading.Thread):
         self._fetch = fetch or self._http
         self._sleep, self._exit = sleep, exit_fn
         self.misses = 0
-        self._halt = threading.Event()
 
     def _http(self) -> bool:
         context = ssl._create_unverified_context() if self.url.startswith("https") else None       # the node's own certificate, asked on its own address
@@ -95,9 +96,6 @@ class Watchdog(threading.Thread):
 
     def run(self) -> None:
         self._sleep(self.interval)                   # the server needs a moment to open its port
-        while not self._halt.is_set():
+        while True:
             self.check()
             self._sleep(self.interval)
-
-    def stop(self) -> None:
-        self._halt.set()

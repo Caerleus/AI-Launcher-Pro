@@ -3,10 +3,10 @@ import ipaddress
 
 import pytest
 
-from ainode.cli import main, run_doctor
+from ainode.cli import run_doctor
 from ainode.config import ConfigError, hash_token, is_private_address, load_config, parse_trusted_networks, validate_bind_address
 
-from conftest import FakeExecutor, ok, write_config
+from conftest import FakeExecutor, write_config
 
 H = hash_token("t")
 TAILSCALE = "100.64.0.0/10"

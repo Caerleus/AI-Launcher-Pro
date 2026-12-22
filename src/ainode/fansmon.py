@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .alerts import Critical, warning
+
 
 class FansReader:
     def __init__(self, path: Path | None, max_age_s: float, clock: Callable[[], float] = time.time):
@@ -50,6 +52,6 @@ class FansReader:
         out = []
         age = self.clock() - state["time"]
         if age > self.max_age_s:
-            out.append(f"fan daemon: its state is {age:.0f} s old (more than {self.max_age_s:.0f} s): it has stopped and the fans are not being controlled by it")
-        out += [f"fan daemon: {a['message']}" for a in state.get("alerts", []) if isinstance(a, dict) and isinstance(a.get("message"), str)]
+            out.append(Critical(f"fan daemon: its state is {age:.0f} s old (more than {self.max_age_s:.0f} s): it has stopped and the fans are not being controlled by it"))
+        out += [warning(f"fan daemon: {a['message']}", a.get("level", "warn")) for a in state.get("alerts", []) if isinstance(a, dict) and isinstance(a.get("message"), str)]
         return out

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .alerts import warning
 from . import gpuid, pciemon
 from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_samples, parse_bench, parse_load_test, save_json
 
@@ -453,4 +454,4 @@ class GpuHealth:
         if not cards:
             return []
         found = self._findings(cards)
-        return [f"GPU {c['address']}{' (' + c['card'] + ')' if c['card'] else ''}: {f['message']}" for c in cards for f in found[c["address"]]] + [f"{f['card']}: {f['message']}" for f in self._untested_findings()]
+        return [warning(f"GPU {c['address']}{' (' + c['card'] + ')' if c['card'] else ''}: {f['message']}", f["level"]) for c in cards for f in found[c["address"]]] + [f"{f['card']}: {f['message']}" for f in self._untested_findings()]

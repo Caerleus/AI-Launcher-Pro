@@ -4,7 +4,7 @@ import pytest
 from ainode.config import ConfigError, load_config
 
 from conftest import write_config
-from test_pciemon import counters, make_dev, put
+from test_pciemon import make_dev
 
 
 def test_node_pcie_reads_the_services_sys_folder(make_service, hermetic_machine):

@@ -25,7 +25,7 @@ from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, gpuid, hardware, identity, inventory, winsys
 from .audit import PERIODS, AuditLog
-from . import statefile, trend as trend_mod
+from . import alerts, statefile, trend as trend_mod
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
@@ -244,20 +244,25 @@ class NodeService:
     @action(Level.READ)
     def node_status(self) -> dict:
         """What is running now: model containers (GPU or cpu, port, state), video memory per GPU, temperatures and fans (with alarms), and `cpu`: temperature,
-        load, frequency, memory and swap, throttling, battery. `warnings` lists what needs attention (the CPU was throttled, ...)."""
+        load, frequency, memory and swap, throttling, battery. `warnings` lists what needs attention (the CPU was throttled, ...) and `warnings_level` how much: ok, warn or crit (something cannot wait)."""
         docker = self.executor.run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=5.0 if self._win else 30.0)       # Docker Desktop without a daemon can hang
         containers = [{"name": c.name, "preset": c.preset, "state": c.state, "gpus": list(c.gpus), "port": c.port}
                       for c in self.launcher.containers()] if docker.ok else []
         gpus, vram, _ = self._gpu_readings()
         volumes = self._volumes() or []
         sensors = self.executor.run(["sensors"]) if not self._win else None            # lm-sensors does not exist on Windows (thermal zones are in `cpu`)
+        cpu = self._win.cpu_status() if self._win else self.cpu_monitor.read()
+        warnings = [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *self.audit.warnings(),
+                    *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)]
+        seen = hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None
         return {"docker_available": docker.ok, "containers": containers,
                 "vram": vram,                                           # rocm-smi's own numbering (as before); `gpus` below covers every backend
                 "gpus": gpus,
                 "gpus_not_configured": self._gpus_not_configured(),       # cards the machine has that config.yaml does not use yet: shown, never enabled
-                "cpu": (cpu := self._win.cpu_status() if self._win else self.cpu_monitor.read()),
-                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *self.audit.warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
-                "sensors": hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None,
+                "cpu": cpu,
+                "warnings": warnings,
+                "warnings_level": alerts.level_of(warnings, seen["alarms"] if seen else ()),
+                "sensors": seen,
                 **({} if docker.ok else {"error": docker.stderr.strip() or f"docker exit code {docker.returncode}"})}
 
     def _gpus_not_configured(self) -> list[dict]:

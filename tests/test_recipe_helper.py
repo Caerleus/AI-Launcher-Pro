@@ -14,9 +14,8 @@ from pathlib import Path
 import pytest
 
 from ainode import recipes as node
-from ainode.executor import CommandResult
 
-from conftest import REPO, FakeExecutor, ok
+from conftest import REPO
 
 HELPER = REPO / "helper" / "ainode-recipe"
 _loader = importlib.machinery.SourceFileLoader("ainode_recipe_helper", str(HELPER))
@@ -140,7 +139,6 @@ def test_every_command_is_an_absolute_path_and_nothing_is_a_shell():
 def test_the_only_things_taken_from_outside_are_the_user_and_the_interface_names():
     """No step contains text that came from a client: the variable parts are the distribution, architecture, user and interfaces."""
     for recipe in ("docker_group", "amd_gpu_access"):
-        hostile = Facts(user="alice; rm -rf /")
         # the helper's own Facts refuses such a name; the table itself only ever sees what Facts returned
         with pytest.raises(helper.Refused):
             helper.Facts(sudo_user="alice; rm -rf /").user()
@@ -440,7 +438,7 @@ def test_both_repository_key_checks_require_exactly_one_public_key_in_the_file(r
 
 
 def gpg_output(pubs, fpr="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"):
-    lines = [f"pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA::::::23::0:", f"fpr:::::::::{fpr}:"]
+    lines = ["pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA::::::23::0:", f"fpr:::::::::{fpr}:"]
     lines += [f"pub:-:255:22:{i:016X}:1700000000:::-:::scESC::::::23::0:" for i in range(pubs - 1)]
     return "\n".join(lines) + "\nuid:-::::1487788586::ABC::Somebody <a@b.c>::::::::::0:\nsub:-:4096:1:7EA0A9C3F273FCD8:1487788586::::::s::::::23:\n"
 
@@ -478,8 +476,8 @@ def test_a_pub_prefix_in_the_middle_of_a_line_is_not_a_second_key():
 
 
 def test_the_node_applies_the_same_rule_to_a_recipe_it_runs_itself():
-    from ainode.recipes import RecipeEngine, Step
-    from ainode.recipes import Plan, Draft, digest_of
+    from ainode.recipes import Step
+    from ainode.recipes import digest_of
     # the node's own step runner (used for the recipes that need no root) checks exact_lines too
     assert node.Step("k", ("a",), ("b",), exact_lines=(("pub:", 1),)).exact_lines == (("pub:", 1),)
     assert digest_of("r", {}, (Step("x", ("a",), ("v",), exact_lines=(("pub:", 1),)),)) != digest_of("r", {}, (Step("x", ("a",), ("v",)),))

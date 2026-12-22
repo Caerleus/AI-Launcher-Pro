@@ -5,7 +5,7 @@ import pytest
 
 from ainode import modelsearch
 from ainode.config import ConfigError, load_config
-from ainode.gguf import MAX_HEADER_BYTES, read_header
+from ainode.gguf import read_header
 from ainode.modelsearch import HeaderCache, search
 
 from conftest import write_config

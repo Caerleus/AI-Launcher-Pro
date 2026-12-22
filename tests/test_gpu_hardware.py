@@ -9,7 +9,7 @@ from ainode.gpubackends import NVIDIA_QUERY, ROCM_QUERY, parse_nvidia_csv, read_
 from ainode.hardware import parse_sensors
 from ainode.executor import CommandResult
 
-from conftest import GPUS, FakeDocker, FakeExecutor, add_preset, ok, prepare_presets, write_config
+from conftest import GPUS, FakeExecutor, add_preset, ok, prepare_presets, write_config
 
 FIX = Path(__file__).parent / "fixtures"
 MIXED = {
@@ -172,16 +172,15 @@ def test_the_old_all_rocm_node_still_gets_its_old_fields(make_service, tmp_path)
     assert out["vram"] == {"0": {"total_mb": 16368, "used_mb": 1024}} and out["gpus"][0]["backend"] == "rocm"
 
 
-def test_backend_memory_and_metrics_interface(tmp_path):
+def test_a_backend_reads_its_own_cards(tmp_path):
     from ainode.config import load_config
     from ainode.gpubackends import backend_for
     cfg = load_config(write_config(tmp_path, gpus=MIXED))
     ex = FakeExecutor({tuple(NVIDIA_QUERY): ok(NVIDIA_QUERY, fixture("nvidia_smi_two_gpus.csv"))})
     b = backend_for("nvidia", cfg, ex)
-    assert b.memory(["1"]) == {"1": {"total_mb": 24564, "used_mb": 1021}}
-    assert b.metrics(["1", "4"])["4"] == {"temperature_c": 71, "temperatures_c": None, "utilization_pct": 98, "power_w": 312.45}
-    gone = backend_for("nvidia", cfg, FakeExecutor())
-    assert gone.memory(["1"]) == {"1": None} and gone.metrics(["1"]) == {"1": None}
+    out = b.read(["1", "4"])
+    assert (out["1"]["total_mb"], out["1"]["used_mb"]) == (24564, 1021) and (out["4"]["temperature_c"], out["4"]["utilization_pct"], out["4"]["power_w"]) == (71, 98, 312.45)
+    assert backend_for("nvidia", cfg, FakeExecutor()).read(["1"])["1"]["available"] is False
 
 
 # ── doctor ────────────────────────────────────────────────────────────────────────────────────────

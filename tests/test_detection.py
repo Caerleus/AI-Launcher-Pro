@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 import yaml
 
-from ainode import cli, config, gpudetect, identity
+from ainode import config, gpudetect, identity
 from ainode.cli import main, run_doctor
 from ainode.config import ConfigError, load_config
 from ainode.service import SUSPEND_COMMAND, PermissionDenied

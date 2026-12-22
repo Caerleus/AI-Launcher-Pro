@@ -3,11 +3,10 @@ import threading
 import time
 
 import pytest
-import yaml
 
 from ainode.config import ConfigError, load_config
 from ainode.executor import CommandResult
-from ainode.recipes import PLAN_TTL_SECONDS, RECIPES, RecipeEngine, RecipeError, digest_of
+from ainode.recipes import PLAN_TTL_SECONDS, RECIPES, digest_of
 from ainode.service import ActionError, BadArguments, BusyError, PermissionDenied, UnknownJobError
 
 from conftest import FakeExecutor, ok, write_config

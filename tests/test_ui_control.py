@@ -183,7 +183,7 @@ def test_the_page_starts_a_checksum_of_a_model_file_and_its_result_is_kept(tmp_p
 
 def test_the_page_plans_a_recipe_and_runs_the_plan_it_was_approved_with(client_for):
     image = "llama-cpp-rocm63:v2"
-    pull, inspect = ("docker", "pull", image), ("docker", "image", "inspect", "--format", "{{.Id}}", image)
+    pull = ("docker", "pull", image)
     ex = FakeExecutor({pull: ok(pull, "Status: Downloaded newer image")})
     svc, c = trusted(client_for, executor=ex, recipes_enabled=True, recipe_images=[image])
     planned = act(c, "recipe_plan", {"recipe": "image_pull", "params": {"image": image}})

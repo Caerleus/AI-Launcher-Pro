@@ -599,7 +599,8 @@ def load_config(path: str | Path) -> NodeConfig:
         raise ConfigError("mode must be 'read_only' or 'operational'") from None
     base = path.resolve().parent
     token = raw.get("token_sha256")
-    if token is not None and (not isinstance(token, str) or len(token) != 64):
+    token = token.lower() if isinstance(token, str) else token                # sha256sum writes it in lower case, other tools do not
+    if token is not None and (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)):
         raise ConfigError("token_sha256 must be the 64-character hex SHA-256 of the token (see: ainode token)")
     prefix = raw.get("container_prefix", "ainode-")
     if not isinstance(prefix, str) or not _PREFIX.match(prefix):
@@ -799,6 +800,7 @@ def load_config(path: str | Path) -> NodeConfig:
     if not isinstance(model_share, bool):
         raise ConfigError("model_share must be true or false")
     share_token = raw.get("share_token_sha256")
+    share_token = share_token.lower() if isinstance(share_token, str) else share_token
     if share_token is not None and (not isinstance(share_token, str) or not re.fullmatch(r"[0-9a-f]{64}", share_token)):
         raise ConfigError("share_token_sha256 must be the 64-character hex SHA-256 of the share token (see: ainode token --share)")
     if model_share and share_token is None:

@@ -6,7 +6,7 @@ from ainode import launcher as launcher_mod
 from ainode.launcher import BadRequest, LaunchError
 from ainode.presets import Preset
 
-from conftest import FakeDocker, add_preset, add_profile, ok
+from conftest import FakeDocker, add_profile, ok
 
 START, STOP = "/opt/srv/start.sh", "/opt/srv/stop.sh"
 

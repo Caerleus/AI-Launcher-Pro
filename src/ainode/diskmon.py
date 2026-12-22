@@ -9,6 +9,8 @@ import re
 import time
 from pathlib import Path
 
+from .alerts import warning
+
 DF_ARGV = ["df", "-P", "-B1", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "efivarfs", "-x", "ramfs"]
 _UNITS = {"B": 1, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12, "KIB": 2**10, "MIB": 2**20, "GIB": 2**30, "TIB": 2**40}
 _SIZE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([A-Za-z]+)\s*$")
@@ -99,5 +101,5 @@ class SizeCache:
 
 
 def warnings_for(volumes: list[dict], warn: int, crit: int) -> list[str]:
-    return [f"disk {v['mount']} is {v['used_pct']:.0f} % full ({v['free_bytes'] // 2**30} GiB free)" + (" - critical" if v["level"] == "crit" else "")
+    return [warning(f"disk {v['mount']} is {v['used_pct']:.0f} % full ({v['free_bytes'] // 2**30} GiB free)" + (" - critical" if v["level"] == "crit" else ""), v["level"])
             for v in volumes if v["level"] != "ok"]

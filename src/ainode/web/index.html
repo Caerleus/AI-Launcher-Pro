@@ -717,7 +717,7 @@ function showControl(info, status, presets, profiles) {
 }
 
 function showBanner(status, disks) {
-  const warns = (status && status.warnings) || [], crit = warns.some(w => /critical|0 RPM|throttled/.test(w)) || (disks && disks.volumes || []).some(v => v.level === "crit");
+  const warns = (status && status.warnings) || [], crit = (status && status.warnings_level === "crit") || (disks && disks.volumes || []).some(v => v.level === "crit");
   const alarms = (status && status.sensors && status.sensors.alarms) || [];
   const all = [...warns, ...alarms.filter(a => !warns.includes(a))];
   if (!all.length) return fill($("banner"));

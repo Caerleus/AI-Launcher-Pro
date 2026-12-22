@@ -1,16 +1,15 @@
 """PR F: the cpu backend, instruction-set awareness (from /proc/cpuinfo flags only), accelerators and CPU monitoring."""
-import shutil
 from pathlib import Path
 
 import pytest
 import yaml
 
-from ainode import cpumon, inventory
-from ainode.config import ConfigError, hash_token, load_config
+from ainode import inventory
+from ainode.config import ConfigError, load_config
 from ainode.launcher import BadRequest
 from ainode.presets import PresetError, load_presets
 
-from conftest import FakeDocker, FakeExecutor, add_preset, add_profile, ok, prepare_presets, write_config
+from conftest import FakeDocker, FakeExecutor, add_preset, add_profile, prepare_presets, write_config
 
 FIX = Path(__file__).parent / "fixtures" / "cpuinfo"
 EXPECTED = {   # fixture -> (level, logical, physical, packages)   (the two real ones hold only the FIRST processor block: 1 logical CPU; their cores come from "cpu cores")

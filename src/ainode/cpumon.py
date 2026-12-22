@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .alerts import Critical
+
 
 def _read(path: Path) -> str | None:
     try:
@@ -216,7 +218,7 @@ class CpuMonitor:
         since_start, since_last = delta(start, now), delta(last, now)
         warnings = []
         if since_last["core"] or since_last["package"]:
-            warnings.append(f"the CPU was throttled since the last call (core +{since_last['core']}, package +{since_last['package']}): it is too hot or out of power budget")
+            warnings.append(Critical(f"the CPU was throttled since the last call (core +{since_last['core']}, package +{since_last['package']}): it is too hot or out of power budget"))
         elif since_start["core"] or since_start["package"]:
             warnings.append(f"the CPU has been throttled since the node started (core {since_start['core']}, package {since_start['package']} times)")
         return ({"core_count": now["core"], "package_count": now["package"], "since_start": since_start, "since_last_call": since_last,

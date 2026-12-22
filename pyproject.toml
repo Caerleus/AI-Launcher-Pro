@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "httpx>=0.27"]
+dev = ["pytest>=8.0", "httpx>=0.27", "ruff>=0.6"]
 
 [project.scripts]
 ainode = "ainode.cli:main"
@@ -31,3 +31,12 @@ ainode = ["web/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+extend-include = ["fans/ainode-fans"]
+
+[tool.ruff.lint]
+select = ["F"]                                   # what is certainly wrong or dead (unused imports and variables, undefined names); no opinion on style
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F811"]                             # a fixture imported from another test file has the name of the argument that uses it

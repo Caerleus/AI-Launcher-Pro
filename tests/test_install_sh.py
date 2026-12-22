@@ -59,14 +59,14 @@ class Env:
         for name in ("usermod", "gpasswd", "chown", "chmod_never"):
             stub(b / name, f'echo "{name} $*" >>"{log}"\n')
         stub(b / "runuser", f'echo "runuser $*" >>"{log}"\nshift 3\nexec "$@"\n')   # runuser -u USER -- cmd...
-        stub(b / "id", f'''case "$*" in
-  "-u") echo "${{STUB_UID:-0}}" ;;
+        stub(b / "id", '''case "$*" in
+  "-u") echo "${STUB_UID:-0}" ;;
   "-un") echo bob ;;
   "-nG alice") echo "$STUB_GROUPS" ;;
   *) /usr/bin/id "$@" ;;
 esac
 ''')
-        stub(b / "getent", f'''case "$1 $2" in
+        stub(b / "getent", '''case "$1 $2" in
   "passwd alice"|"passwd bob") exit 0 ;;
   "group docker") [ "$STUB_DOCKER_GROUP" = 1 ] && exit 0 || exit 2 ;;
   *) exit 2 ;;

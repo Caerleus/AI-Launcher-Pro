@@ -16,7 +16,6 @@ from pathlib import Path
 
 import yaml
 
-from . import gpudetect
 from .config import ConfigError, load_config
 
 BEGIN = "# BEGIN hardware (written by `ainode hardware`: the block is replaced at each run; the rest of this file is yours)"
@@ -191,10 +190,6 @@ def write(config_path: Path, found: list[dict], *, dry_run: bool = False) -> Upd
     result.changed = True
     result.backup = backup
     return result
-
-
-def detect_here() -> list[dict]:
-    return gpudetect.detect()
 
 
 def describe(result: Update, dry_run: bool) -> str:

@@ -6,7 +6,7 @@ import pytest
 from ainode import cpumon, inventory
 
 from conftest import FakeDocker, prepare_presets
-from test_cpu import FIX, cpu_service, proc_with
+from test_cpu import cpu_service, proc_with
 
 
 @pytest.fixture(autouse=True)

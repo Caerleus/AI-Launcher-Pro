@@ -2,7 +2,7 @@ import pytest
 import yaml
 
 from ainode.profiles import load_profiles
-from ainode.service import ActionFailed, BadArguments, PermissionDenied
+from ainode.service import BadArguments, PermissionDenied
 
 from conftest import GPUS, FakeDocker, add_preset, add_profile, prepare_presets
 

@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 from pathlib import Path
 
 import pytest
@@ -18,7 +17,7 @@ from ainode.server import build_app
 from ainode.service import NodeService
 from ainode import tokens
 
-from conftest import PORT, FakeExecutor, prepare_presets, write_config
+from conftest import PORT, FakeExecutor, write_config
 
 MAIN = "main-token"
 SHARE = "share-token"

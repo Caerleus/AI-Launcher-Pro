@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -28,6 +29,12 @@ def _redact(value):
     if isinstance(value, list):
         return [_redact(v) for v in value]
     return value
+
+
+def _kind(name: str, source: str | None) -> str:
+    """What a line is counted under: the action, or the action with (job) for the end of a job and (step) for one step of it; the job's own id never makes a kind of its own."""
+    base = name.split(".")[0]
+    return f"{base} (step)" if re.search(r"\.step\d+$", name) else f"{base} (job)" if source == "job" else name
 
 
 class AuditLog:
@@ -119,7 +126,7 @@ class AuditLog:
             if ts[:len(since)] < since or (until and ts[:len(until)] > until) or (action and action not in (name, base)) or (failed_only and row.get("ok")) or skip(row):
                 continue
             matched, first, last = matched + 1, first or ts, ts
-            entry = counts.setdefault(ts[:PERIODS[by]], {}).setdefault(f"{base} (job)" if row.get("source") == "job" else name, {"calls": 0, "failed": 0})
+            entry = counts.setdefault(ts[:PERIODS[by]], {}).setdefault(_kind(name, row.get("source")), {"calls": 0, "failed": 0})
             entry["calls"] += 1
             entry["failed"] += not row.get("ok")
             rows.append(row)

@@ -81,12 +81,6 @@ class GpuBackend:
         """{card: {available, reason?, total_mb, used_mb, temperature_c, utilization_pct, power_w}}"""
         raise NotImplementedError
 
-    def memory(self, cards: list[str]) -> dict[str, dict | None]:
-        return {c: ({"total_mb": r["total_mb"], "used_mb": r["used_mb"]} if r["available"] else None) for c, r in self.read(cards).items()}
-
-    def metrics(self, cards: list[str]) -> dict[str, dict | None]:
-        return {c: ({k: r[k] for k in ("temperature_c", "temperatures_c", "utilization_pct", "power_w")} if r["available"] else None) for c, r in self.read(cards).items()}
-
     # what `ainode doctor` says: (name, status, detail) with status ok | warn
     def doctor(self, cards: list[str]) -> list[tuple[str, str, str]]:
         raise NotImplementedError

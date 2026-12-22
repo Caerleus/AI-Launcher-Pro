@@ -18,6 +18,7 @@ from . import inventory as inventory_mod
 from . import recipes as recipes_mod
 from .config import ConfigError, find_duplicate_keys, hash_token, is_private_address, load_config, url_host
 from .executor import Executor, SubprocessExecutor
+from .launcher import BadRequest, cards_for
 from .service import SHUTDOWN_BIN, SHUTDOWN_MESSAGE, SUSPEND_COMMAND
 from .inventory import collect
 from .presets import PresetError, load_presets
@@ -109,7 +110,7 @@ def _sudo_full_proof(names: str, executor) -> Check:
     planned = executor.run(["sudo", "-n", SHUTDOWN_BIN, "-h", "+1", SHUTDOWN_MESSAGE])
     cancelled = executor.run(["sudo", "-n", SHUTDOWN_BIN, "-c"])
     if planned.ok and not cancelled.ok:
-        return Check("fail", "fail", f"the one-minute shutdown was scheduled and could NOT be cancelled ({(cancelled.stderr or '').strip()}): run `sudo shutdown -c` NOW")
+        return Check("sudo", "fail", f"the one-minute shutdown was scheduled and could NOT be cancelled ({(cancelled.stderr or '').strip()}): run `sudo shutdown -c` NOW")
     if not planned.ok:
         return Check("sudo", "warn", f"the real `shutdown -h +1` call was refused although `sudo -n -l` lists it: {(planned.stderr or '').strip().splitlines()[0] if planned.stderr else 'refused'}. "
                                      "node_shutdown will fail: compare /etc/sudoers.d/ainode with `readlink -f /usr/sbin/shutdown`.")
@@ -147,6 +148,14 @@ def _sudo_checks(cfg, executor, prove: bool = False) -> list[Check]:
     rs = " This machine uses sudo-rs, which can read the same rule differently from classic sudo: compare `sudo -n -l` with /etc/sudoers.d/ainode and the real path of /usr/sbin/shutdown (`readlink -f`)." if "sudo-rs" in version.stdout else ""
     return [Check("sudo", "warn", f"sudo does not allow this user to run, without a password: {', '.join(denied)}. node_shutdown / node_suspend will fail "
                                   f"(run sudo ./install.sh again, or check /etc/sudoers.d/ainode).{rs}")]
+
+
+def _cards_exist(gpu: str, cfg) -> bool:
+    """Whether the node would accept this GPU choice of a preset: one card, "both", a set such as "1,2", or the cpu."""
+    try:
+        return bool(cards_for(gpu, list(cfg.gpus)))
+    except BadRequest:
+        return False
 
 
 def _no_image(preset, cfg, card: str) -> bool:
@@ -264,8 +273,7 @@ def run_doctor(config_path: str, executor: Executor | None = None, check_port: b
     try:
         presets = load_presets(cfg.presets_dir)
         checks.append(Check("presets", "ok" if presets else "warn", f"{len(presets)} preset(s) in {cfg.presets_dir}"))
-        known = set(cfg.gpus) | ({"both"} if len(cfg.gpus) > 1 else set()) | {"cpu"}
-        bad = sorted(f"{p.id}:{k}" for p in presets.values() for k in p.gpus if k not in known)
+        bad = sorted(f"{p.id}:{k}" for p in presets.values() for k in p.gpus if not _cards_exist(k, cfg))
         cpu_only = bool(presets) and not cfg.gpus and any(p.allows_cpu for p in presets.values())
         checks.append(Check("preset GPUs", "fail" if bad else ("ok" if cfg.gpus or cpu_only else "warn"),
                             f"preset(s) use GPUs missing from config.yaml 'gpus': {', '.join(bad)}" if bad
