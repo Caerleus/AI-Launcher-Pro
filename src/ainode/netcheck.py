@@ -6,14 +6,14 @@ measuring) and back on in the page's settings. One reading every `interval` seco
 from __future__ import annotations
 
 import json
-import os
 import re
 import socket
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Callable
+
+from .statefile import write_json
 
 NAMES = ("lan", "internet")
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")       # no leading "-": it would be read as an option by ping
@@ -55,10 +55,7 @@ class Prefs:
             raise ValueError("settings can only be true or false, for: " + ", ".join(self.defaults))
         with self._lock:
             now = {**self.get(), **changes}
-            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".prefs-")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(now, f)
-            os.replace(tmp, self.path)
+            write_json(self.path, now)
         return now
 
 

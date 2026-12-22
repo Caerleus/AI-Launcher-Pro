@@ -6,6 +6,8 @@ port: 8700
 mode: operational          # read_only | operational (change it by hand on the machine, never remotely)
 presets_dir: presets          # the node's live preset files (ignored by git); copy examples/presets/example-model.yaml to start
 audit_log: audit.jsonl
+# audit_max_mb: 20             # past this size the audit log is set aside as audit.jsonl.1 (then .2 ...) and a new one starts; 0 = never
+# audit_keep_files: 5          # set-aside logs kept; the oldest is dropped
 # network: private          # private (default) = the one private IPv4 address above.
 #                            any = a public or IPv6 address, or 0.0.0.0; the node REFUSES to start with `any` and no token.
 # trusted_networks: [100.64.0.0/10]   # networks YOU declare private, for example Tailscale. Addresses inside them are accepted as `bind`

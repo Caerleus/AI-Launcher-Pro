@@ -7,8 +7,10 @@ decorated with @action(level) and it appears everywhere.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import inspect
 import json
+import logging
 import os
 import re
 import shlex
@@ -33,6 +35,9 @@ from .presets import Preset, adhoc_id
 from .profiles import Profile, ProfileError, check_profile, set_aside, write_profile
 from .recipes import RecipeEngine, RecipeError, RecipeFailed
 from .wol import WOL_PORT, send_magic_packet
+
+
+log = logging.getLogger(__name__)
 
 
 class ActionError(Exception):
@@ -146,16 +151,14 @@ class NodeService:
             level = self.level_of(fn)
             if not is_allowed(level, self.config.mode, self.config.recipes_enabled, self.config.shell_state() == "on"):
                 shell = self.config.shell_state()
-                why = ("shell access ended at " + self.config.shell_until.isoformat() + ": the owner sets a new end with `ainode shell --enable`" if level is Level.SHELL and self.config.mode.value == "operational" and shell == "expired"
+                why = ("this machine's clock is wrong (it is before the day shell access was turned on), so its end time cannot be checked: shell_run works again once the clock is set" if level is Level.SHELL and shell == "expired" and self.config.clock_is_behind()
+                       else "shell access ended at " + self.config.shell_until.isoformat() + ": the owner sets a new end with `ainode shell --enable`" if level is Level.SHELL and self.config.mode.value == "operational" and shell == "expired"
                        else "shell access is off on this node: the owner turns it on with `ainode shell --enable` on the machine (it shows the risks and asks him to type ACCETTO)" if level is Level.SHELL and self.config.mode.value == "operational"
                        else "recipes are off on this node (recipes_enabled in its config)" if level is Level.RECIPE and self.config.mode.value == "operational"
                        else f"the node is in '{self.config.mode.value}' mode")
                 raise PermissionDenied(f"'{name}' needs level {int(level)} ({level.name.lower()}); {why}")
             self._local.after = []
-            try:
-                result = validate_call(fn)(**args)
-            except (ValidationError, TypeError) as e:
-                raise BadArguments(f"bad arguments for '{name}': {e}") from None
+            result = self._call(name, fn, args)
         except ActionError as e:
             self._local.after = []
             self.audit.record(source=source, action=name, args=args, ok=False, error=str(e), client=client)
@@ -166,6 +169,31 @@ class NodeService:
         for callback in after:                       # a job starts only now, so its audit lines always come after the call's own line
             callback()
         return result
+
+    @staticmethod
+    def _call(name: str, fn: Callable, args: dict) -> Any:
+        """Checks the arguments, then runs the action. Whatever goes wrong comes out as an ActionError, so every door answers with a reason and the audit log has a line; a fault of the
+        node itself is said to be one (never "bad arguments") and its stack goes to the node's log."""
+        @functools.wraps(fn)
+        def checked(*a, **k):
+            return a, k
+        try:
+            positional, named = validate_call(checked)(**args)
+        except (ValidationError, TypeError) as e:
+            raise BadArguments(f"bad arguments for '{name}': {e}") from None
+        try:
+            return fn(*positional, **named)
+        except ActionError:
+            raise
+        except BadRequest as e:
+            raise BadArguments(str(e)) from None
+        except Busy as e:
+            raise BusyError(str(e)) from None
+        except LaunchError as e:
+            raise ActionFailed(str(e)) from None
+        except Exception as e:
+            log.exception("'%s' failed", name)
+            raise ActionFailed(f"'{name}' failed inside the node ({type(e).__name__}: {e}); the details are in the node's log") from None
 
     def _after_audit(self, callback) -> None:
         pending = getattr(self._local, "after", None)
@@ -225,7 +253,7 @@ class NodeService:
                 "gpus": gpus,
                 "gpus_not_configured": self._gpus_not_configured(),       # cards the machine has that config.yaml does not use yet: shown, never enabled
                 "cpu": (cpu := self._win.cpu_status() if self._win else self.cpu_monitor.read()),
-                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
+                "warnings": [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *self.audit.warnings(), *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)],
                 "sensors": hardware.parse_sensors(sensors.stdout, self.config.sensors_ignore, self.config.fan_stop_ok_below_c) if sensors is not None and sensors.ok else None,
                 **({} if docker.ok else {"error": docker.stderr.strip() or f"docker exit code {docker.returncode}"})}
 
@@ -1469,8 +1497,7 @@ class NodeService:
         if old is None and (directory / f"{profile.id}.yaml").exists():
             raise BadArguments(f"{profile.id}.yaml exists in the profiles folder but is not a valid profile of this node: set it aside by hand")
         try:
-            before = set_aside(directory, profile.id) if old is not None else None
-            write_profile(directory, profile)
+            before = write_profile(directory, profile, replace=old is not None)
         except (OSError, ProfileError) as e:
             raise ActionFailed(f"cannot write the profile: {e}") from None
         self.profiles[profile.id] = profile

@@ -8,11 +8,12 @@ Nothing is installed and nothing is kept but one small file with the best speed 
 from __future__ import annotations
 
 import json
-import os
 import re
 import statistics
 from dataclasses import dataclass
 from pathlib import Path
+
+from .statefile import READABLE, write_json
 
 _KEYS = {"image", "command", "volumes", "timeout_seconds", "at_start", "start_delay_seconds", "canary_min_pct", "baseline_file", "sibling_speed_warn_pct", "sibling_speed_crit_pct", "results_file"}
 
@@ -132,12 +133,10 @@ def compare_siblings(runs: dict[str, dict]) -> dict[str, dict]:
     return out
 
 
-def write_json(path: Path, data) -> None:
-    """Through a temporary file and a rename, so a power cut leaves the old file or the new one. A failing write is ignored: these files are a convenience."""
-    tmp = path.with_name(path.name + ".tmp")
+def save_json(path: Path, data) -> None:
+    """A failing write is ignored: these files are a convenience and never stop the node."""
     try:
-        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-        os.replace(tmp, path)
+        write_json(path, data, READABLE, indent=1)
     except OSError:
         pass
 
@@ -174,4 +173,4 @@ class Baseline:
 
     def _save(self) -> None:
         if self.path:
-            write_json(self.path, self.best)
+            save_json(self.path, self.best)

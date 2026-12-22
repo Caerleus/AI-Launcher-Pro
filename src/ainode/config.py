@@ -11,7 +11,7 @@ import hmac
 import ipaddress
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -129,7 +129,7 @@ class Mode(str, Enum):
 # Home/office LAN ranges plus loopback (handy for development and tests).
 _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 
-_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "token_sha256",
+_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "audit_keep_files", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
          "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
@@ -332,6 +332,8 @@ class NodeConfig:
     mode: Mode
     presets_dir: Path
     audit_log: Path
+    audit_max_mb: int = 20                       # the audit log is set aside (audit.jsonl.1, .2 ...) when it passes this size; 0 = never
+    audit_keep_files: int = 5                    # how many set-aside audit logs are kept; the oldest is dropped
     token_sha256: str | None = None
     container_prefix: str = "ainode-"           # containers are named <prefix><preset id>
     gpus: dict[str, tuple[str, ...]] = field(default_factory=dict)   # card key -> device files to give a container (empty for nvidia)
@@ -479,9 +481,19 @@ class NodeConfig:
         """'off' (not enabled), 'expired' (shell_access_until has passed) or 'on'. Looked at at every call, so an end time needs no restart."""
         if not self.shell_access:
             return "off"
-        if self.shell_until is not None and (now or datetime.now().astimezone()) >= self.shell_until:
+        now = now or datetime.now().astimezone()
+        if self.shell_until is not None and (now >= self.shell_until or self.clock_is_behind(now)):
             return "expired"
         return "on"
+
+    def clock_is_behind(self, now: datetime | None = None) -> bool:
+        """True when this machine says it is a day or more before the owner accepted the risks of the shell: a board without a battery restarts years back, and an end time that has passed
+        would look far away until the clock is set."""
+        try:
+            accepted = datetime.strptime(self.shell_risk_accepted[:16], "%Y-%m-%d %H:%M").astimezone()
+        except ValueError:
+            return False                                             # not in the form `ainode shell --enable` writes: nothing to compare with
+        return (now or datetime.now().astimezone()) < accepted - timedelta(days=1)
 
     @property
     def tls(self) -> bool:
@@ -634,6 +646,11 @@ def load_config(path: str | Path) -> NodeConfig:
         history_name = None
     elif not isinstance(history_name, str):
         raise ConfigError("history_file must be a file name (default history.jsonl), or empty to keep the readings in memory only")
+    audit_max_mb, audit_keep = raw.get("audit_max_mb", 20), raw.get("audit_keep_files", 5)
+    if isinstance(audit_max_mb, bool) or not isinstance(audit_max_mb, int) or not 0 <= audit_max_mb <= 10_000:
+        raise ConfigError("audit_max_mb must be a whole number of MB between 0 (never set aside) and 10000 (default 20)")
+    if isinstance(audit_keep, bool) or not isinstance(audit_keep, int) or not 1 <= audit_keep <= 100:
+        raise ConfigError("audit_keep_files must be a whole number between 1 and 100 (default 5)")
     pcie_warn = raw.get("pcie_warn_per_hour", 20)
     if isinstance(pcie_warn, bool) or not isinstance(pcie_warn, int) or not 1 <= pcie_warn <= 100000:
         raise ConfigError("pcie_warn_per_hour must be a whole number of errors per hour between 1 and 100000 (default 20)")
@@ -853,6 +870,8 @@ def load_config(path: str | Path) -> NodeConfig:
         mode=mode,
         presets_dir=(base / raw.get("presets_dir", "presets")).resolve(),
         audit_log=(base / raw.get("audit_log", "audit.jsonl")).resolve(),
+        audit_max_mb=audit_max_mb,
+        audit_keep_files=audit_keep,
         token_sha256=token,
         container_prefix=prefix,
         gpus=parsed_gpus,

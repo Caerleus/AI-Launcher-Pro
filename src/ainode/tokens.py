@@ -12,7 +12,6 @@ import re
 import secrets
 import stat
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +19,7 @@ import yaml
 
 from . import winsys
 from .config import ConfigError, hash_token, load_config
+from .statefile import write_text
 
 log = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"                              # tests switch it to exercise the Windows branch on Linux
@@ -108,12 +108,7 @@ def write_token(config_path: str | Path, token_file: str | Path | None = None, f
     except OSError as e:
         raise TokenError(f"cannot write {target}: {e.strerror}") from None
     try:                                                    # replace the config atomically, keeping its permissions
-        mode = stat.S_IMODE(config_path.stat().st_mode)
-        fd, tmp = tempfile.mkstemp(dir=config_path.parent, prefix=config_path.name + ".")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, config_path)
+        write_text(config_path, new_text, stat.S_IMODE(config_path.stat().st_mode))
     except OSError as e:
         if previous is None:                                # undo, so the token file never disagrees with the config
             target.unlink(missing_ok=True)

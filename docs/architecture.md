@@ -20,7 +20,8 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 | `config.py` | Reads `config.yaml`; validates the bind address (private IPv4 only) and the token hash |
 | `executor.py` | The only place that runs commands: argument lists, never a shell. Tests swap in a fake |
 | `permissions.py` | Levels (0 read, 1 preset, 2 recipe) and modes (`read_only`, `operational`) |
-| `audit.py` | Append-only JSON lines of every call; secrets are masked |
+| `audit.py` | Append-only JSON lines of every call; secrets are masked; set aside by size (`audit_max_mb`, `audit_keep_files`); a line that cannot be written goes to the node's log and `node_status` warns |
+| `statefile.py` | The one way the small state files are written (temporary file and rename) and the end of a log is read |
 | `presets.py` | One validated YAML file per model; launch arguments come only from here |
 | `inventory.py` | CPU (AVX flags), memory, interfaces (MAC, speed, IPv6 state) from `/proc` and `/sys` |
 | `service.py` | The action layer (`dispatch`) |

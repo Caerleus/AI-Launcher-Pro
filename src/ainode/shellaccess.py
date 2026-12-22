@@ -1,15 +1,16 @@
 """Level 3, the free shell: what the owner is shown, what he types, and the two lines it writes into config.yaml.
 
 `ainode shell --enable` prints RISKS, asks for the word ACCETTO and only then writes `shell_access: true`, `shell_risk_accepted: "<date> <user>"` and,
-when an end time was asked for, `shell_access_until`. Nothing else turns it on: the web page never writes the configuration.
+when an end time was asked for, `shell_access_until`. The page does the same (`shell_on`: a registered browser, the word typed
+by the owner after the same risks); nothing else turns it on.
 """
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from .statefile import write_text
 
 ACCEPT_WORD = "ACCETTO"            # Italian for "I accept": typed in capitals, nothing else counts
 KEYS = ("shell_access", "shell_risk_accepted", "shell_access_until")
@@ -62,16 +63,7 @@ def _rewrite(config_path: Path, drop: tuple[str, ...], add: list[str]) -> None:
     if body and not body.endswith("\n"):
         body += "\n"
     body += "".join(a + "\n" for a in add)
-    mode = config_path.stat().st_mode & 0o7777
-    fd, tmp = tempfile.mkstemp(dir=config_path.parent, prefix=".config-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(body)
-        os.chmod(tmp, mode)
-        os.replace(tmp, config_path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    write_text(config_path, body, config_path.stat().st_mode & 0o7777)
 
 
 def enable(config_path: str | Path, who: str, until: datetime | None = None, now: datetime | None = None) -> str:

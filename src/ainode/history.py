@@ -7,12 +7,13 @@ and a failing write is ignored: the history is a convenience and never stops the
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from collections import deque
 from pathlib import Path
 from typing import Callable
+
+from .statefile import READABLE, write_text
 
 MAX_POINTS = 720                           # one hour at 5 s, five hours at 25 s: the oldest points are dropped
 
@@ -24,35 +25,40 @@ class History:
         self.path = Path(path) if path else None
         self._points: deque[tuple[float, dict]] = deque(maxlen=max_points)
         self._lock = threading.Lock()
+        self._waiting_for: float | None = None              # the clock is behind the readings of the file (a board without a battery, before NTP): the time of the last one
         self._appended = 0                                  # lines added to the file since it was last rewritten
         if self.path:
             self._load()
 
     def _load(self) -> None:
-        """Read the file back: only the readings still inside the window (max_points readings long), then rewrite it so it holds just those."""
+        """Read the file back: only the readings still inside the window (max_points readings long), then rewrite it so it holds just those. When the last reading is later than now it is
+        the clock that is wrong, not the file: nothing is loaded or rewritten, and `record` comes back here once the clock has passed it."""
         try:
             lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return
         cutoff = self._clock() - self.max_points * self.interval
-        now = self._clock()
+        now, last = self._clock(), None
+        self._points.clear()
         for line in lines:
             try:
                 row = json.loads(line)
                 t, values = float(row["t"]), row["v"]
             except (ValueError, KeyError, TypeError):
                 continue
+            last = t
             if isinstance(values, dict) and cutoff <= t <= now and (not self._points or t >= self._points[-1][0]):
                 self._points.append((t, {k: v for k, v in values.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}))
-        if len(self._points) != len(lines):
+        self._waiting_for = last if last is not None and last > now else None
+        if self._waiting_for is not None:
+            self._points.clear()
+        elif len(self._points) != len(lines):
             self._rewrite()
 
     def _rewrite(self) -> None:
-        tmp = self.path.with_name(self.path.name + ".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text("".join(json.dumps({"t": round(t, 1), "v": v}, separators=(",", ":")) + "\n" for t, v in self._points), encoding="utf-8")
-            os.replace(tmp, self.path)
+            write_text(self.path, "".join(json.dumps({"t": round(t, 1), "v": v}, separators=(",", ":")) + "\n" for t, v in self._points), READABLE)
             self._appended = 0
         except OSError:
             pass
@@ -61,9 +67,11 @@ class History:
         clean = {k: v for k, v in values.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
         with self._lock:
             now = self._clock()
+            if self._waiting_for is not None and now >= self._waiting_for:
+                self._load()                                # the clock is right again
             self._points.append((now, clean))
             if self.path:
-                if self._appended >= self.max_points:       # the file holds about twice the window: rewrite it with the window only
+                if self._appended >= self.max_points and self._waiting_for is None:       # the file holds about twice the window: rewrite it with the window only
                     self._rewrite()
                 else:
                     try:

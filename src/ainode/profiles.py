@@ -179,14 +179,20 @@ def set_aside(directory: Path, profile_id: str) -> Path | None:
     return target
 
 
-def write_profile(directory: Path, profile: Profile) -> Path:
-    """Write `<id>.yaml` through a temporary file and a rename; the caller has already set an older file aside (an existing one is never overwritten)."""
+def write_profile(directory: Path, profile: Profile, replace: bool = False) -> Path | None:
+    """Write `<id>.yaml`. An existing file is never overwritten: with `replace` it is set aside and its new place returned, without it this refuses. The new text is on the disk before the
+    old file moves, so a full disk leaves the old profile where it was."""
     directory = Path(directory)
     directory.mkdir(exist_ok=True)
     target = directory / f"{profile.id}.yaml"
-    if target.exists():
+    if target.exists() and not replace:
         raise ProfileError(f"{target.name} exists: set it aside first")
     tmp = directory / f".{profile.id}.yaml.tmp"
-    tmp.write_text(profile_text(profile), encoding="utf-8")
-    os.rename(tmp, target)
-    return target
+    try:
+        tmp.write_text(profile_text(profile), encoding="utf-8")
+        before = set_aside(directory, profile.id) if replace else None
+        os.rename(tmp, target)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    return before

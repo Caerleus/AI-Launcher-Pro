@@ -1,8 +1,8 @@
 """Browsers the owner has registered as trusted, so the web page does not ask for the token again after a refresh.
 
 How it works: the page asks for the token ONCE; the node then hands that browser its own random secret in a cookie and keeps only
-the SHA-256 of it. The cookie is good for reading (GET /api/<read action>) and nothing else: no MCP, no POST, no level 1 or 2
-action, so a stolen cookie can look but not touch. The owner can list and revoke devices with `ainode devices`. The token itself is
+the SHA-256 of it. The cookie is good for reading (GET /api/<read action>), never for MCP or for POST /api. With `ui_control: true`
+it also works the page's own buttons (POST /ui/act, the actions in server.UI_ACTIONS): then a stolen cookie can load models and turn the shell on. The owner can list and revoke devices with `ainode devices`. The token itself is
 never stored in the browser.
 """
 from __future__ import annotations
@@ -10,12 +10,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import secrets
-import tempfile
 import threading
 import time
 from pathlib import Path
+
+from .statefile import write_json
 
 COOKIE_NAME = "ainode_device"
 MAX_DEVICES = 20
@@ -52,16 +52,7 @@ class DeviceStore:
 
     def _save(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"devices": rows}, f, indent=1)
-            os.replace(tmp, self.path)
-        except OSError:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        write_json(self.path, {"devices": rows}, indent=1)                # readable by the node's user only
 
     def register(self, name: object, client: str | None) -> tuple[str, str]:
         """-> (device id, cookie value). The cookie value is shown here and nowhere else."""

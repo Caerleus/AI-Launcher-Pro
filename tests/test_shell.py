@@ -61,9 +61,10 @@ def test_the_level_needs_operational_mode_and_the_switch():
 def test_the_end_time_is_checked_at_every_call():
     from ainode.config import NodeConfig
     base = datetime(2026, 11, 20, 12, 0).astimezone()
-    cfg = type("C", (), {})()
-    cfg.shell_access, cfg.shell_until = True, base + timedelta(hours=2)
-    state = lambda now: NodeConfig.shell_state(cfg, now)               # noqa: E731
+    cfg = NodeConfig.__new__(NodeConfig)                               # only the shell settings matter here
+    for name, value in (("shell_access", True), ("shell_until", base + timedelta(hours=2)), ("shell_risk_accepted", "2026-11-20 11:59 owner")):
+        object.__setattr__(cfg, name, value)
+    state = cfg.shell_state
     assert state(base) == "on" and state(base + timedelta(hours=2)) == "expired"
 
 

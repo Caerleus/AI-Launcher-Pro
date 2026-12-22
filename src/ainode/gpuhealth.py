@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import gpuid, pciemon
-from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_samples, parse_bench, parse_load_test, write_json
+from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_samples, parse_bench, parse_load_test, save_json
 
 PERF_LEVELS = ("auto", "low", "high", "manual", "profile_standard", "profile_min_sclk", "profile_min_mclk", "profile_peak")
 _SETTING_KEYS = {"enabled", "clock_min_pct", "mem_clock_min_pct", "busy_min_pct", "confirm_samples", "sibling_pct", "probe_interval_seconds",
@@ -306,7 +306,7 @@ class GpuHealth:
         saved for `ainode gpu-health`, which runs in a process of its own."""
         self.untested, self.skipped = dict(untested), dict(skipped)
         if self.results_path:
-            write_json(self.results_path, {"at": self._clock(), "results": self.load_results, "untested": self.untested, "skipped": self.skipped})
+            save_json(self.results_path, {"at": self._clock(), "results": self.load_results, "untested": self.untested, "skipped": self.skipped})
 
     def load_saved(self) -> float | None:
         """Takes over what the node's last pass found and returns when that was; None when there is none. The result of a card that is no longer in that slot is left out."""

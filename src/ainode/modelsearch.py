@@ -10,13 +10,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 import threading
 from pathlib import Path
 from typing import Callable
 
 from . import gguf
 from .models import PART_SUFFIX, TRASH_DIR
+from .statefile import write_json
 
 MAX_FILES = 2000                              # a search that finds more is cut here and says so (`truncated`)
 _SHARD = re.compile(r"^(?P<stem>.+)-(?P<n>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
@@ -72,10 +72,7 @@ class HeaderCache:
             if not self.dirty and len(entries) == len(self._load()):
                 return                                                  # nothing new and nothing to forget
             try:
-                fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".modelheaders-")
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(entries, f)
-                os.replace(tmp, self.path)
+                write_json(self.path, entries)
                 self._entries, self.dirty = entries, False
             except OSError:
                 pass                                                   # the answers are still right in memory

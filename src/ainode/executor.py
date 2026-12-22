@@ -48,4 +48,6 @@ class SubprocessExecutor:
             return CommandResult(argv, 127, "", f"command not found: {argv[0]}")
         except subprocess.TimeoutExpired:
             return CommandResult(argv, 124, "", f"timed out after {timeout:g}s")
+        except OSError as e:                             # not executable, a folder, arguments too long ...: an answer like the others, never a crash of the caller
+            return CommandResult(argv, 126, "", f"cannot run {argv[0]}: {e.strerror or e}")
         return CommandResult(argv, p.returncode, p.stdout, p.stderr)

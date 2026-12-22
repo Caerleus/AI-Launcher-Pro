@@ -12,6 +12,8 @@ import time
 from collections import deque
 from pathlib import Path
 
+from .statefile import READABLE, write_text
+
 KINDS = ("correctable", "nonfatal", "fatal")
 # PCI class (the high 16 bits of /sys/.../class) -> what the page shows. Anything not listed is "other".
 CLASSES = {0x0300: "gpu", 0x0302: "gpu", 0x0380: "gpu", 0x0108: "nvme", 0x0106: "sata", 0x0200: "network", 0x0280: "network",
@@ -95,7 +97,7 @@ class AerTracker:
 
     def _write_all(self) -> None:
         try:
-            self.path.write_text("".join(json.dumps({"t": t, "totals": tot}) + "\n" for t, tot in self._samples), encoding="utf-8")
+            write_text(self.path, "".join(json.dumps({"t": t, "totals": tot}) + "\n" for t, tot in self._samples), READABLE)
         except OSError:
             pass   # the record is a convenience: a failing write never stops the node
 

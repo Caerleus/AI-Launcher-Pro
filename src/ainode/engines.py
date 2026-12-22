@@ -10,8 +10,6 @@ and the path, both validated first (see `service.image_engine_register`).
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -19,6 +17,7 @@ from typing import Callable
 
 from .config import engine_path_ok
 from .executor import Executor
+from .statefile import write_json
 
 PROBE_TIMEOUT_SECONDS = 60.0
 # where the known llama.cpp images keep the server, tried in this order after the node's own default
@@ -51,10 +50,7 @@ class EngineStore:
         return self.all().get(image)
 
     def _write(self, entries: dict) -> None:
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".engines-")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        write_json(self.path, entries, indent=2, sort_keys=True)
 
     def _raw(self) -> dict:
         try:
@@ -227,10 +223,7 @@ class CapsStore:
             self._write(entries)
 
     def _write(self, entries: dict) -> None:
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".engcaps-")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        write_json(self.path, entries, indent=2, sort_keys=True)
 
     def set(self, image: str, image_id: str, engine: str, caps: dict) -> None:
         with self._lock:

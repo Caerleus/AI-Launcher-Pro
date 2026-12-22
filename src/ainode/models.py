@@ -19,12 +19,12 @@ import json
 import os
 import re
 import shutil
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 from .presets import Preset
+from .statefile import write_json
 
 PART_SUFFIX = ".part"                           # a model file still being copied in: `<name>.gguf.part`
 TRASH_DIR = "_to_delete"                         # inside a model folder: where `model_trash` puts a file the owner may delete by hand
@@ -186,10 +186,7 @@ class HashCache:
         with self._lock:
             self._data[str(file)] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256}
             try:                                                        # a failed write only means the hash is computed again next time
-                fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(self._data, f)
-                os.replace(tmp, self.path)
+                write_json(self.path, self._data)
             except OSError:
                 pass
 
