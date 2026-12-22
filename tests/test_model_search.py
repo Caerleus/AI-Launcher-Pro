@@ -129,7 +129,7 @@ def test_a_split_model_is_one_entry_described_by_its_first_part(tmp_path):
 def test_says_which_presets_use_a_model_and_marks_unreadable_files(tmp_path):
     make_gguf(tmp_path / "used.gguf")
     (tmp_path / "broken.gguf").write_bytes(b"nope")
-    r = search([(str(tmp_path), "preset")], 1, HeaderCache(None), {(str(tmp_path), "used.gguf"): {"p1"}})
+    r = search([(str(tmp_path), "preset")], 1, HeaderCache(None), {str((tmp_path / "used.gguf").resolve()): {"p1"}})
     by = {m["file"]: m for m in r["models"]}
     assert by["used.gguf"]["used_by"] == ["p1"] and by["used.gguf"]["in_preset_folder"] is True
     assert by["broken.gguf"]["header_ok"] is False and by["broken.gguf"]["header_why"] == "not a GGUF file" and by["broken.gguf"]["architecture"] is None

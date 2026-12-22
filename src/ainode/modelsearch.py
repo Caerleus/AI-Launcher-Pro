@@ -106,8 +106,8 @@ def _walk(root: Path, depth: int):
         stack.extend((s, level + 1) for s in sorted(subs, reverse=True))
 
 
-def search(roots: list[tuple[str, str]], depth: int, cache: HeaderCache, used: dict[tuple[str, str], set[str]]) -> dict:
-    """roots: [(folder, "preset" | "config")]. `used` maps (folder, file name) to the presets that use that file.
+def search(roots: list[tuple[str, str]], depth: int, cache: HeaderCache, used: dict[str, set[str]]) -> dict:
+    """roots: [(folder, "preset" | "config")]. `used` is `models.uses`: real path -> what uses that file.
     {"folders": [{path, from, readable}], "models": [...], "truncated": bool}."""
     folder_rows, models, seen, keep, truncated = [], [], set(), set(), False
     for root, origin in roots:
@@ -136,7 +136,7 @@ def search(roots: list[tuple[str, str]], depth: int, cache: HeaderCache, used: d
                 keep.add(full)
                 head = cache.header(full, first[1], first[2])
                 size = sum(p[1] for p in parts)
-                users = sorted({pid for p in parts for pid in used.get((str(folder), p[0]), ())})
+                users = sorted({pid for p in parts for pid in used.get(os.path.realpath(folder / p[0]), ())})
                 row = {"path": full, "folder": str(folder), "file": first[0], "kind": "mmproj" if "mmproj" in first[0].lower() else "model",
                        "size_bytes": size, "size_gb": round(size / 1e9, 2), "shards": len(parts), "used_by": users, "in_preset_folder": str(folder) == root and origin == "preset",
                        "header_ok": bool(head.get("ok")), "header_why": head.get("why")}

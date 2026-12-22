@@ -1,9 +1,9 @@
 """The model files on this machine, as far as the presets show them.
 
 The node does not search the disk: it looks only in the folders the owner wrote in the presets (`folders`), directly inside each one (a model
-file never sits in a sub-folder, a preset's `file` has no directories). For each `.gguf` it says how big it is and which presets use it, so
-"what can I clean up?" has an answer. A model split in shards (`name-00001-of-00003.gguf`) is one model; a `--mmproj /models/<file>` in a preset's
-`args` counts as a use of that file. A file no preset uses is `used_by: []`, never a reason by itself to remove it (it may be something the owner
+file never sits in a sub-folder, a preset's `file` has no directories). For each `.gguf` it says how big it is and what uses it, so
+"what can I clean up?" has an answer. A model split in shards (`name-00001-of-00003.gguf`) is one model. `uses` says what counts as a use: a preset's model, every
+other file its arguments name (a projector, a draft model, a LoRA), the files a command preset names, and the models chosen directly in a profile. A file nothing uses is `used_by: []`, never a reason by itself to remove it (it may be something the owner
 loads by hand).
 
 Nothing here changes a file. Putting an unused model aside is the recipe `model_trash` (it moves, it never deletes). A model on its way in is a file called
@@ -32,13 +32,39 @@ _SHARD = re.compile(r"^(?P<stem>.+)-(?P<n>\d{5})-of-(?P<total>\d{5})\.gguf$", re
 MODEL_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+()-]{0,200}\.gguf", re.I)       # a plain file name: no directories, no spaces
 
 
-def _mmproj_files(args: list[str]) -> list[str]:
-    """The file names a preset gives to --mmproj (`/models/<name>`; anything else is not in the model folder and is ignored)."""
-    found = []
-    for i, a in enumerate(args):
-        value = a.split("=", 1)[1] if a.startswith("--mmproj=") else (args[i + 1] if a == "--mmproj" and i + 1 < len(args) else None)
-        if value and value.startswith("/models/") and "/" not in value[len("/models/"):]:
-            found.append(value[len("/models/"):])
+CONTAINER_MODELS = "/models/"                    # where a model container sees the preset's model folder
+
+
+def _paths_in(words) -> list[str]:
+    """The absolute paths among some words: a word of its own (`--mmproj /models/x.gguf`), or what follows its `=` (`--model-draft=/models/x.gguf`)."""
+    return [v for v in (w.partition("=")[2] if w.startswith("-") and "=" in w else w for w in words) if v.startswith("/")]
+
+
+def uses(presets: dict[str, Preset], profiles: dict | None = None) -> dict[str, set[str]]:
+    """{real path of a file: who uses it} for every file a preset or a profile names. Whatever the option is called, a file named in the arguments is a use: a list of known
+    options would miss the next one. Real paths, so a model kept elsewhere and linked into a model folder is in use in both places."""
+    found: dict[str, set[str]] = {}
+
+    def add(path: str | Path, who: str) -> None:
+        found.setdefault(os.path.realpath(path), set()).add(who)
+
+    for p in presets.values():
+        if p.command is not None:                       # no container: its words are paths of this machine
+            for path in _paths_in([*p.command.start, *p.command.env.values()]):
+                add(path, p.id)
+            continue
+        home = next((f for f in p.folders if (Path(f) / p.file).is_file()), None)
+        if home is None:
+            continue
+        add(Path(home) / p.file, p.id)
+        for path in _paths_in([*p.args, *(a for extra in p.backends.values() for a in extra.args)]):
+            name = path.removeprefix(CONTAINER_MODELS)
+            if path.startswith(CONTAINER_MODELS) and "/" not in name:      # anything else is not in the model folder
+                add(Path(home) / name, p.id)
+    for profile in (profiles or {}).values():
+        for step in profile.steps:
+            if step.free:
+                add(step.file, f"profile {profile.id}")
     return found
 
 
@@ -63,17 +89,11 @@ def _listing(folder: Path) -> tuple[bool, dict[str, tuple[int, float]]]:
     return True, out
 
 
-def scan(presets: dict[str, Preset]) -> dict:
+def scan(presets: dict[str, Preset], profiles: dict | None = None) -> dict:
     folders = list(dict.fromkeys(f for p in presets.values() for f in p.folders))
-    used: dict[tuple[str, str], set[str]] = {}          # (folder, file name) -> presets that use it
-    missing = []
-    for p in (p for p in presets.values() if not p.is_command):
-        home = next((f for f in p.folders if (Path(f) / p.file).is_file()), None)
-        if home is None:
-            missing.append({"preset": p.id, "file": p.file, "folders": list(p.folders)})
-            continue
-        for name in [p.file, *_mmproj_files(p.args)]:
-            used.setdefault((home, name), set()).add(p.id)
+    used = uses(presets, profiles)
+    missing = [{"preset": p.id, "file": p.file, "folders": list(p.folders)} for p in presets.values()
+               if not p.is_command and not any((Path(f) / p.file).is_file() for f in p.folders)]
 
     rows, folder_rows, downloading = [], [], []
     for folder in folders:
@@ -92,7 +112,7 @@ def scan(presets: dict[str, Preset]) -> dict:
         for key, names in sorted(groups.items()):
             names.sort()
             size = sum(files[n][0] for n in names)
-            users = sorted({pid for n in names for pid in used.get((folder, n), ())})
+            users = sorted({pid for n in names for pid in used.get(os.path.realpath(Path(folder) / n), ())})
             row = {"folder": folder, "file": names[0], "kind": "mmproj" if "mmproj" in names[0].lower() else "model",
                    "size_bytes": size, "size_gb": round(size / 1e9, 2), "shards": len(names), "used_by": users,
                    "modified": _iso(max(files[n][1] for n in names))}

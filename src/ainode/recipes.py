@@ -103,6 +103,7 @@ class Context:
     user_name: str | None = None                 # the user the node runs as (None: ask the system)
     host_root: Path = Path("/")                  # where "/dev/kfd", "/dev/dri" are looked for (a folder of its own in tests)
     presets: dict = field(default_factory=dict)  # the node's presets: the model folders the owner listed, and which model each one uses
+    profiles: dict = field(default_factory=dict) # the node's profiles: a model chosen directly in one is in use too
 
     def user(self) -> str:
         if self.user_name:
@@ -151,19 +152,19 @@ def _trash_params(ctx: Context, params: dict) -> dict:
     folder, file = params.get("folder"), params.get("file")
     if not isinstance(folder, str) or not isinstance(file, str) or not models_mod.MODEL_FILE.fullmatch(file):
         raise RecipeError("model_trash needs 'folder' (one of the model folders of the presets, as node_models shows it) and 'file' (the file name, a .gguf, no directories)")
-    found = models_mod.scan(ctx.presets)
+    found = models_mod.scan(ctx.presets, ctx.profiles)
     row = next((m for m in found["models"] if m["folder"] == folder and m["file"] == file), None)
     if row is None:
         folders = ", ".join(f["path"] for f in found["folders"]) or "none: no preset lists a folder"
         raise RecipeError(f"'{file}' is not a model file in '{folder}' (the folders of the presets: {folders}; see node_models)", "refused")
     if row["used_by"]:
-        raise RecipeError(f"'{file}' is used by {', '.join(row['used_by'])}: change or remove that preset first, this recipe only sets aside a file no preset uses", "refused")
+        raise RecipeError(f"'{file}' is used by {', '.join(row['used_by'])}: change or remove that first, this recipe only sets aside a file no preset and no profile uses", "refused")
     return {"folder": folder, "file": file}
 
 
 def _trash_draft(ctx: Context, p: dict) -> Draft:
     folder, file = p["folder"], p["file"]
-    row = next(m for m in models_mod.scan(ctx.presets)["models"] if m["folder"] == folder and m["file"] == file)
+    row = next(m for m in models_mod.scan(ctx.presets, ctx.profiles)["models"] if m["folder"] == folder and m["file"] == file)
     names = row.get("files") or [file]
     trash = f"{folder}/{models_mod.TRASH_DIR}"
     clash = [n for n in names if Path(trash, n).exists()]
@@ -768,9 +769,9 @@ def _state_wol(ctx: Context):
 RECIPES: dict[str, Recipe] = {
     "image_pull": Recipe("image_pull", "Download a Docker image that the owner listed in recipe_images (docker pull).",
                          {"image": "an image name from this node's recipe_images allow-list"}, _image_draft, _image_params),
-    "model_trash": Recipe("model_trash", "Set aside a model file that no preset uses: it is MOVED into a _to_delete folder inside the same model folder (a rename, nothing is copied or deleted). "
+    "model_trash": Recipe("model_trash", "Set aside a model file that no preset and no profile uses: it is MOVED into a _to_delete folder inside the same model folder (a rename, nothing is copied or deleted). "
                           "The owner deletes that folder by hand when sure.",
-                          {"folder": "one of the model folders of the presets (as node_models shows it)", "file": "the name of a .gguf file in it that no preset uses"}, _trash_draft, _trash_params),
+                          {"folder": "one of the model folders of the presets (as node_models shows it)", "file": "the name of a .gguf file in it that no preset and no profile uses"}, _trash_draft, _trash_params),
     "model_copy_ssh": Recipe("model_copy_ssh", "Copy a model file into one of the model folders from a machine the owner listed in ssh_sources (rsync over ssh with the owner's key and pinned host key). "
                              "It is written as <name>.gguf.part, checked, and renamed only at the end; an existing file is never overwritten; a stopped copy continues.",
                              {"source": "a name from this node's ssh_sources", "folder": "one of the model folders of the presets (as node_models shows it)",
@@ -835,9 +836,11 @@ def digest_of(recipe: str, params: dict, steps: tuple[Step, ...]) -> str:
 
 class RecipeEngine:
     def __init__(self, config: NodeConfig, executor: Executor, audit: AuditLog, proc_root: Path | str = "/proc",
-                 clock: Callable[[], float] = time.time, sys_root: Path | str = "/sys", host_root: Path | str = "/", presets: dict | None = None):
+                 clock: Callable[[], float] = time.time, sys_root: Path | str = "/sys", host_root: Path | str = "/", presets: dict | None = None,
+                 profiles: dict | None = None):
         self.config, self.executor, self.audit, self._clock = config, executor, audit, clock
-        self._ctx = Context(config, executor, Path(proc_root), Path(sys_root), host_root=Path(host_root), presets=presets or {})
+        self._ctx = Context(config, executor, Path(proc_root), Path(sys_root), host_root=Path(host_root), presets=presets if presets is not None else {},
+                            profiles=profiles if profiles is not None else {})      # the node's own dicts, not copies: what is added later is seen
         self._plans: dict[str, Plan] = {}
         self._lock = threading.Lock()              # plans table
         self._run_lock = threading.Lock()          # one recipe at a time

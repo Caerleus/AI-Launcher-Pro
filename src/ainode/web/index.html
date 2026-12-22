@@ -394,7 +394,7 @@ function showModelsDisk(m) {
     return r;
   });
   (m.models || []).forEach(x => {
-    const r = el("div", "row"), users = x.used_by.length ? x.used_by.join(", ") : "not used by any preset";
+    const r = el("div", "row"), users = x.used_by.length ? x.used_by.join(", ") : "not used by any preset or profile";
     r.append(el("span", "label", x.file + (x.shards > 1 ? " (" + x.shards + " parts)" : "")), el("span", x.used_by.length ? "val" : "none", users + " · " + gib(x.size_bytes)));
     kids.push(r);
     if (x.shards === 1) kids.push(...checksumBlock(x));          // a split model has one hash per part: not offered here

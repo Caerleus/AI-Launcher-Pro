@@ -231,3 +231,48 @@ def test_scan_alone_changes_nothing(make_service, tmp_path):
     before = sorted(p.name for p in (tmp_path / "models").iterdir())
     scan(make_service().presets)
     assert sorted(p.name for p in (tmp_path / "models").iterdir()) == before
+
+
+# ── what counts as a use: a file in use must never be offered to model_trash ─────────────────────
+def refused(svc, tmp_path, file):
+    with pytest.raises(PermissionDenied, match="is used by"):
+        svc.dispatch("recipe_plan", {"recipe": "model_trash", "params": {"folder": str(tmp_path / "models"), "file": file}}, "t")
+
+
+@pytest.mark.parametrize("arg", [["--model-draft", "/models/side.gguf"], ["-md", "/models/side.gguf"], ["--lora=/models/side.gguf"]])
+def test_any_model_file_in_the_arguments_of_a_preset_is_in_use(make_service, tmp_path, arg):
+    add_preset(tmp_path, "main", 8300, args=arg)
+    put(tmp_path, "side.gguf", 40)
+    svc = make_service(token=TOKEN, recipes_enabled=True)
+    assert rows(svc)["side.gguf"]["used_by"] == ["main"]
+    refused(svc, tmp_path, "side.gguf")
+
+
+def test_a_model_chosen_directly_in_a_profile_is_in_use(make_service, tmp_path):
+    from ainode.profiles import Profile
+    path = put(tmp_path, "free.gguf", 40)
+    svc = make_service(token=TOKEN, recipes_enabled=True)
+    assert rows(svc)["free.gguf"]["used_by"] == []
+    svc.profiles["p"] = Profile.model_validate({"id": "p", "steps": [{"file": str(path), "image": "i:1", "gpu": "0"}]})       # saved while the node runs
+    assert rows(svc)["free.gguf"]["used_by"] == ["profile p"]
+    assert next(m for m in svc.dispatch("model_search", {}, "t")["models"] if m["file"] == "free.gguf")["used_by"] == ["profile p"]
+    refused(svc, tmp_path, "free.gguf")
+
+
+def test_the_target_of_a_link_a_preset_uses_is_in_use_too(make_service, tmp_path):
+    add_preset(tmp_path, "linked", 8300, file="link.gguf")
+    target = put(tmp_path, "kept-elsewhere.gguf", 40)
+    link = tmp_path / "models" / "link.gguf"
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    svc = make_service(token=TOKEN, recipes_enabled=True)
+    assert rows(svc)["kept-elsewhere.gguf"]["used_by"] == ["linked"]
+    refused(svc, tmp_path, "kept-elsewhere.gguf")
+
+
+def test_a_file_a_command_preset_names_is_in_use():
+    from ainode.models import uses
+    from ainode.presets import Preset
+    p = Preset.model_validate({"id": "c", "port": 8300, "gpus": {"0": {}}, "command": {"start": ["/opt/s", "--model=/data/a.gguf"], "stop": ["/opt/s"], "env": {"DRAFT": "/data/b.gguf"}}})
+    found = uses({"c": p})
+    assert found["/data/a.gguf"] == {"c"} and found["/data/b.gguf"] == {"c"}

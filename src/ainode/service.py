@@ -94,7 +94,7 @@ class NodeService:
         self._run_later = lambda delay, fn: threading.Timer(delay, fn).start()       # tests replace it
         self._power_lock, self._power_pending = threading.Lock(), None               # power: systemd keeps the pending shutdown here, so node_shutdown_cancel can stop it
         self.cpu_monitor = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")        # remembers the throttle counters from the node's start
-        self.recipes = RecipeEngine(config, executor, audit, proc_root=proc_root or "/proc", sys_root=sys_root or "/sys", host_root=host_root or "/", presets=presets)
+        self.recipes = RecipeEngine(config, executor, audit, proc_root=proc_root or "/proc", sys_root=sys_root or "/sys", host_root=host_root or "/", presets=self.presets, profiles=self.profiles)
         self._sizes = diskmon.SizeCache()
         self._http_get = http_reader
         self._http_post = http_poster
@@ -676,12 +676,12 @@ class NodeService:
 
     @action(Level.READ)
     def node_models(self) -> dict:
-        """The model files in the folders the presets list (it searches nowhere else, and not inside sub-folders): for each `.gguf` its size and `used_by`, the presets that use it
-        (a preset's model file, or a `--mmproj /models/<file>` in its args; a model split in shards is one entry, `files` lists them). `used_by: []` means no preset uses it: it may still
+        """The model files in the folders the presets list (it searches nowhere else, and not inside sub-folders): for each `.gguf` its size and `used_by`, the presets and profiles that use it
+        (a preset's model file or any `/models/<file>` in its args, such as --mmproj or --model-draft; `profile <id>` for a model chosen directly in a profile; a model split in shards is one entry, `files` lists them). `used_by: []` means none of them uses it: it may still
         be something you load by hand, so ask before removing it. `folders` gives, for each folder, how much the models take, how much of that is unused, how much is already set aside in
         `_to_delete` (`trash_bytes`) and the free space of its disk. `missing` lists presets whose model file is in none of their folders. Read-only: it changes nothing.
         To free space use the recipe `model_trash` (it moves an unused file into `_to_delete`; the owner deletes that by hand)."""
-        return models_mod.scan(self.presets)
+        return models_mod.scan(self.presets, self.profiles)
 
     @action(Level.READ)
     def model_search(self) -> dict:
@@ -690,14 +690,9 @@ class NodeService:
         fails), `name`, `size_label`, `quant` (Q4_K_M ...; the quantisation the file name states wins over the header, which can be generic), `context_length` (the most the model was trained for), `layers`, `experts` (a mixture-of-experts model), plus its size, which presets use it
         (`used_by`) and `in_preset_folder`. `header_ok: false` with `header_why` means the file is not a GGUF or is damaged. A model split in shards is one entry. `truncated` is true when more
         files exist than the node lists. Read-only: it reads the first part of each file once (the answer is kept in `model_headers_file`) and changes nothing."""
-        used: dict[tuple[str, str], set[str]] = {}
-        for p in (p for p in self.presets.values() if not p.is_command):
-            home = next((f for f in p.folders if (Path(f) / p.file).is_file()), None)
-            if home is not None:
-                used.setdefault((home, p.file), set()).add(p.id)
         roots = [(f, "preset") for f in dict.fromkeys(f for p in self.presets.values() for f in p.folders)]
         roots += [(f, "config") for f in self.config.model_folders if f not in {r for r, _ in roots}]
-        return modelsearch.search(roots, self.config.model_search_depth, self.headers, used)
+        return modelsearch.search(roots, self.config.model_search_depth, self.headers, models_mod.uses(self.presets, self.profiles))
 
     def _adhoc_image_allowed(self, image: str) -> bool:
         """An image the owner listed (a preset, recipe_images, engine_paths or one the node registered), or any image when engine_scan_unlisted is on."""
