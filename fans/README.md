@@ -33,7 +33,7 @@ Each `[[fans]]` entry follows the **hottest** of its `sensors` (a GPU's junction
 
 **Speed check.** Put the steady speed `probe` printed in a fan as `expected_rpm` (its speed at 100 %). The daemon then reports a fan that, at `slow_min_duty_pct` (80) or more, turns below `slow_below_pct` (75) of the speed it should have at that duty (`expected_rpm` scaled by the duty) for `slow_after_s` (60): a dying bearing, a blocked blade, a fan on the wrong header. It is a warning (`node_fans`, `node_status`); 0 rpm stays the stall alert.
 
-Safe by default: a sensor that cannot be read sends its fans to `sensor_lost_duty_pct` (100), a sensor at `critical_temp_c` sends them to 100 %, and when the daemon stops it gives every output back as it found it (the board's automatic mode).
+Safe by default: a sensor that cannot be read sends its fans to `sensor_lost_duty_pct` (100), a sensor at `critical_temp_c` sends them to 100 %, and when the daemon stops, or cannot start because an output is missing, it gives every output back as it found it (the board's automatic mode). An output that cannot be set is a critical alert, and the other fans go on.
 
 ## Identity, not numbers
 

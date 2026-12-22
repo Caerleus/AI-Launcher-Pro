@@ -394,3 +394,49 @@ def test_a_wrong_expected_rpm_is_refused(value):
     fan = {"name": "GPU 1", "output": {"chip": "nct6779", "pwm": 1}, "sensors": ["gpu1"], "curve": [[40, 20], [60, 60]], "expected_rpm": value}
     with pytest.raises(fans.ConfigError, match="expected_rpm"):
         config(fans=[fan])
+
+
+# ── an output that is lost ───────────────────────────────────────────────────────────────────────
+def two_outputs(tmp_path):
+    """GPU 1 on the board chip, a second fan on another chip, both following a card at 90 C."""
+    root = sys_tree(tmp_path)
+    hwmon(root, 7, "other", pwm1=50, pwm1_enable=2, fan1_input=900)
+    (root / "class/hwmon/hwmon11/temp2_input").write_text("90000\n")
+    fan = {"sensors": ["gpu1"], "curve": [[40, 20], [80, 100]]}
+    return root, {"fans": [{"name": "first", "output": {"chip": "nct6779", "pwm": 1}, **fan}, {"name": "second", "output": {"chip": "other", "pwm": 1}, **fan}]}
+
+
+def test_an_output_that_disappears_is_critical_and_the_other_fans_go_on(tmp_path):
+    root, layout = two_outputs(tmp_path)
+    f = fans.Fans(config(**layout), str(root))
+    f.take_over()
+    board, other = root / "class/hwmon/hwmon0", root / "class/hwmon/hwmon7"
+    (board / "name").rename(board / "gone")
+    state = f.cycle()
+    assert (other / "pwm1").read_text().strip() == "255"                            # the fan after the lost one is still driven
+    assert [(a["level"], a["fan"]) for a in state["alerts"]] == [("crit", "first")] and "cannot be set" in state["alerts"][0]["message"]
+    (board / "gone").rename(board / "name")
+    (board / "pwm1_enable").write_text("5\n")                                       # the driver came back in automatic mode
+    assert f.cycle()["alerts"] == []
+    assert (board / "pwm1_enable").read_text().strip() == "1" and (board / "pwm1").read_text().strip() == "255"
+
+
+def test_a_start_that_fails_half_way_gives_back_the_outputs_it_took(tmp_path, capsys):
+    root, _ = two_outputs(tmp_path)
+    (root / "class/hwmon/hwmon7/name").unlink()
+    path = tmp_path / "fans.toml"
+    path.write_text('[sensors.g]\nchip = "amdgpu"\npci = "0000:43:00.0"\ntemp = 2\n' + "".join(
+        f'[[fans]]\nname = "{n}"\noutput = {{ chip = "{c}", pwm = 1 }}\nsensors = ["g"]\ncurve = [[40, 20], [80, 100]]\n' for n, c in (("first", "nct6779"), ("second", "other"))))
+    assert fans.main(["run", "--config", str(path), "--sys-root", str(root), "--once"]) == 1
+    board = root / "class/hwmon/hwmon0"
+    assert (board / "pwm1_enable").read_text().strip() == "5" and (board / "pwm1").read_text().strip() == "102"
+    assert "other" in capsys.readouterr().err
+
+
+def test_a_state_file_that_cannot_be_written_does_not_touch_the_fans(tmp_path, monkeypatch, capsys):
+    root, layout = two_outputs(tmp_path)
+    monkeypatch.setattr(fans, "load_config", lambda path: config(**layout))
+    seen = []
+    monkeypatch.setattr(fans.Fans, "publish", lambda self, state: seen.append((root / "class/hwmon/hwmon7/pwm1").read_text().strip()) or (_ for _ in ()).throw(OSError("full")))
+    assert fans.main(["run", "--sys-root", str(root), "--once"]) == 0
+    assert seen == ["255"] and "cannot write the state file" in capsys.readouterr().err

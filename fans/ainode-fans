@@ -12,7 +12,8 @@ Rules this script keeps, because it runs as root:
     of a chip (`chip` + `temp` number, a GPU also by its PCI address): the script finds them under /sys/class/hwmon by looking, never by number
     (the hwmonN numbers change with the boot and with the cables), and writes only `pwmN` and `pwmN_enable` there.
   * It fails safe: a sensor it cannot read, or a temperature at `critical_temp_c`, sends the fan to `sensor_lost_duty_pct` / 100 %; when it
-    stops (a signal, an error) it puts every output back as it found it. A fan that is told to run and stays at 0 rpm is reported, not hidden,
+    stops (a signal, an error, a start that fails half way) it puts every output back as it found it. An output that cannot be set
+    is a critical alert and the other fans go on. A fan that is told to run and stays at 0 rpm is reported, not hidden,
     and so is one that turns far slower than its `expected_rpm` (a fan that is dying, blocked or on the wrong header).
 
 Commands:
@@ -235,6 +236,7 @@ class Fans:
         self.previous = {f["name"]: None for f in config["fans"]}
         self.stalled_since = {}
         self.slow_since = {}
+        self.lost = set()                     # fans whose output could not be set in the last cycle
         self.original = {}                    # pwm file -> (enable, pwm) as found
         self.last_log = None
         self.last_alerts = None
@@ -299,14 +301,23 @@ class Fans:
             name = fan["name"]
             duty, why, level = decide(fan, readings, self.previous[name], self.history[name], s)
             self.previous[name] = duty
-            base = self._output(fan)
-            if not self.dry_run:
-                write(os.path.join(base, f"pwm{fan['pwm']}"), round(duty * 255 / 100))
             rpm = None
             try:
-                rpm = int(read(os.path.join(base, f"fan{fan['rpm']}_input")))
-            except (OSError, ValueError):
-                pass
+                base = self._output(fan)
+                if not self.dry_run:
+                    if name in self.lost:             # it is back, maybe after a driver reload that put it in automatic mode: take it again
+                        write(os.path.join(base, f"pwm{fan['pwm']}_enable"), MANUAL)
+                    write(os.path.join(base, f"pwm{fan['pwm']}"), round(duty * 255 / 100))
+            except (OSError, ConfigError) as e:           # this output is lost: say so, and go on with the other fans, which still have a card to cool
+                why, level = f"this output cannot be set ({e})", "crit"
+                self.lost.add(name)
+                self.previous[name] = None                # when it comes back it goes straight to what the curve asks for
+            else:
+                self.lost.discard(name)
+                try:
+                    rpm = int(read(os.path.join(base, f"fan{fan['rpm']}_input")))
+                except (OSError, ValueError):
+                    pass
             stalled = False
             if rpm == 0 and duty >= s["stall_min_duty_pct"]:
                 since = self.stalled_since.setdefault(name, now)
@@ -353,10 +364,15 @@ class Fans:
 def cmd_run(a):
     try:
         config = load_config(a.config)
-        fans = Fans(config, a.sys_root, a.dry_run)
+    except ConfigError as e:
+        print(f"ainode-fans: {e}", file=sys.stderr)
+        return 1
+    fans = Fans(config, a.sys_root, a.dry_run)
+    try:
         fans.take_over()
     except (ConfigError, OSError) as e:
         print(f"ainode-fans: {e}", file=sys.stderr)
+        fans.give_back()                                  # the outputs already taken must not stay in manual mode with nobody driving them
         return 1
     stop = []
 
@@ -370,13 +386,12 @@ def cmd_run(a):
     code = 0
     try:
         while not stop:
+            state = fans.cycle()                          # a fan that cannot be set is an alert in the state, never an error that stops the others
+            fans.log(state)
             try:
-                state = fans.cycle()
                 fans.publish(state)
-                fans.log(state)
-            except (OSError, ConfigError) as e:           # a chip gone or a file unreadable: say so and send every fan to the safe duty, then try again
-                print(f"ainode-fans: {e}", file=sys.stderr, flush=True)
-                fans.previous = {k: config["settings"]["sensor_lost_duty_pct"] for k in fans.previous}
+            except OSError as e:                          # the node will see an old state and warn; the fans are already set
+                print(f"ainode-fans: cannot write the state file: {e}", file=sys.stderr, flush=True)
             if a.once:
                 break
             deadline = time.monotonic() + interval
