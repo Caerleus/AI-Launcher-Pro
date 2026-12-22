@@ -5,7 +5,7 @@ from pathlib import Path
 PAGE = Path(__file__).resolve().parents[1] / "src" / "ainode" / "web" / "index.html"
 
 # Actions the page does not name yet, with the group that adds them.
-TO_BUILD: dict[str, str] = {a: "the History and archive card (docs/ui-parity.md)" for a in ("audit_history", "archive_list", "archive_trash")}
+TO_BUILD: dict[str, str] = {a: "the History and archive card (docs/ui-parity.md)" for a in ("node_trend", "audit_history", "archive_list", "archive_trash")}
 
 # Actions the page deliberately does not have, with the reason (docs/ui-parity.md, shell row).
 EXCEPTIONS = {

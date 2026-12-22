@@ -98,6 +98,18 @@ def set_aside(name: str, folder: Path | str) -> Path:
     return target
 
 
+def ends_with_newline(path: Path | str) -> bool:
+    """False when the last line was cut short by a power loss: what is added next must start on a line of its own. True for no file or an empty one."""
+    try:
+        with open(path, "rb") as f:
+            if not f.seek(0, os.SEEK_END):
+                return True
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) == b"\n"
+    except FileNotFoundError:
+        return True
+
+
 def last_lines(path: Path | str, n: int) -> list[str]:
     """The last `n` lines, oldest first, reading only the end of the file; [] when there is no file."""
     try:

@@ -25,7 +25,7 @@ from pydantic import ValidationError, validate_call
 
 from . import __version__, buildinfo, cpumon, fansmon, gpuhealth, pciemon, preview, diskmon, history as history_mod, inference, netcheck, fallback, gpubackends, gpudetect, gpuid, hardware, identity, inventory, winsys
 from .audit import PERIODS, AuditLog
-from . import statefile
+from . import statefile, trend as trend_mod
 from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_mod, gpuarch, hwconfig, models as models_mod, modelsearch, shellaccess, storage as storage_mod, update as update_mod
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
@@ -109,7 +109,8 @@ class NodeService:
         self._bench_lock = threading.Lock()                 # one speed test at a time: two at once would measure each other
         interval = max(config.history_interval_seconds, 1)
         self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
-        self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file)
+        self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file,
+                                           trend=trend_mod.Trend(config.trend_file, self._card_serials) if config.trend_file else None)
         self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
         self.headers = modelsearch.HeaderCache(config.model_headers_file)      # what each .gguf header says, read once per file
         self._sys = Path(sys_root or "/sys")
@@ -582,6 +583,31 @@ class NodeService:
         minutes = max(1, min(int(minutes), self.config.history_hours * 60))
         return {"enabled": self.config.history_interval_seconds > 0, **self.history.series(minutes)}
 
+    def _card_serials(self) -> dict[str, str | None]:
+        """Which card is behind each GPU number now: its own serial, or its PCI address when the driver gives none."""
+        sys = Path(self._inventory_roots.get("sys", "/sys"))
+        found = {k: gpuid.address_of(sys, files) for k, files in self.config.gpus.items()}
+        return {k: (gpuid.unique_id(sys, a) or a) if a else None for k, a in found.items()}
+
+    @staticmethod
+    def _check_dates(**dates: str) -> None:
+        for name, value in dates.items():
+            if value and not re.fullmatch(r"\d{4}(-\d\d(-\d\d(T\d\d(:\d\d)?)?)?)?", value):
+                raise BadArguments(f"{name} must be a date such as 2026-12 or 2026-12-05")
+
+    @action(Level.READ)
+    def node_trend(self, since: str = "", until: str = "", series: str = "", by: str = "day", limit: int = 100) -> dict:
+        """How this machine changed over weeks, months and years: the lowest, average and highest value of each reading per period (temperatures, load, power, video memory, fan duty and
+        RPM, disks, tokens per second). `by` is hour, day, month or year; `since` and `until` are dates, both included ("2026-12" or "2026-12-05"); `series` keeps the names that
+        contain it ("gpu2", "temp", "fan:"). `periods` are the newest `limit` (at most 1000), `hours` how many hours of each the node was on, `cards` which card (its serial) was behind each
+        GPU number and since when: compare a card with itself, not a number with itself. One line per hour is kept for good; for the last hours in detail use `node_history`."""
+        if by not in trend_mod.PERIODS:
+            raise BadArguments(f"by must be one of: {', '.join(trend_mod.PERIODS)}")
+        self._check_dates(since=since, until=until)
+        if self.history.trend is None:
+            return {"enabled": False}
+        return {"enabled": self.config.history_interval_seconds > 0, **self.history.trend.read(since, until, series, by, max(1, min(int(limit), 1000)))}
+
     def sample(self) -> dict:
         """One flat reading for the history (called by the sampler thread, never by a client)."""
         values: dict[str, Any] = {}
@@ -602,6 +628,9 @@ class NodeService:
         values["cpu.temp"] = max(temps) if temps else None
         mem = cpu.get("memory") or {}
         values["mem.pct"] = round(100.0 * mem["used_mb"] / mem["total_mb"], 1) if mem.get("used_mb") is not None and mem.get("total_mb") else None
+        fans = self.fans.report()
+        for f in fans.get("fans") or [] if fans.get("available") and not fans.get("stale") else []:
+            values[f"fan:{f['name']}.duty"], values[f"fan:{f['name']}.rpm"] = f.get("duty_pct"), f.get("rpm")
         for v in self._volumes() or []:
             values[f"disk:{v['mount']}.pct"] = v["used_pct"]
         for m in self._read_models(remember=True):
@@ -1118,9 +1147,7 @@ class NodeService:
         unless `reads` is true or `action` names one (a failed one is always there). It reads every file, so a long history takes a few seconds."""
         if by not in PERIODS:
             raise BadArguments(f"by must be one of: {', '.join(PERIODS)}")
-        for name, value in (("since", since), ("until", until)):
-            if value and not re.fullmatch(r"\d{4}(-\d\d(-\d\d(T\d\d(:\d\d)?)?)?)?", value):
-                raise BadArguments(f"{name} must be a date such as 2026-12 or 2026-12-05")
+        self._check_dates(since=since, until=until)
         looks = {n for n, fn in self.actions().items() if self.level_of(fn) is Level.READ}
         quiet = lambda row: bool(row.get("ok")) and row["action"] in looks             # noqa: E731
         return self.audit.history(since=since, until=until, action=action, contains=contains, failed_only=failed_only, by=by, limit=limit,

@@ -91,6 +91,8 @@ health_interval_seconds: 2
 # history_interval_seconds: 15
 # history_hours: 24
 # history_file: history.jsonl
+# One line per hour with the lowest, average and highest value of each reading, kept for good (about 10 MB a year): node_trend reads it. Empty = none.
+# trend_file: trend.jsonl
 # PCIe errors (AER): the node reads the kernel's counters of every device once an hour and keeps the samples in pcie_file (empty = memory only). A device
 # is "warn" from pcie_warn_per_hour correctable errors in the last hour (a few isolated ones are normal) and "crit" at any non-fatal or fatal error.
 # pcie_warn_per_hour: 20

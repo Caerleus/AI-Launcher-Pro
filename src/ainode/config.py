@@ -129,7 +129,7 @@ class Mode(str, Enum):
 # Home/office LAN ranges plus loopback (handy for development and tests).
 _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 
-_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "archive_dir", "benchmarks_max_rows", "token_sha256",
+_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "trend_file", "archive_dir", "benchmarks_max_rows", "token_sha256",
          "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
          "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
@@ -388,6 +388,7 @@ class NodeConfig:
     benchmarks_file: Path = Path("benchmarks.jsonl")   # the results of node_benchmark_start, one JSON line each
     history_interval_seconds: int = 15           # seconds between samples for the page's curves; 0 = no history
     history_hours: int = 24                      # how far back the readings are kept (1 to 168)
+    trend_file: Path | None = None               # one line per hour (lowest, average, highest of each reading), never trimmed; None = none
     history_file: Path | None = None             # where they are kept on disk so a restart finds them again (history.jsonl); None = memory only
     pcie_warn_per_hour: int = 20                 # correctable PCIe errors in the last hour from which a device is "warn" (any non-fatal or fatal error is "crit")
     adhoc_port_start: int = 8200                 # model_load_start gives a model of its own choosing the first free port from here up (presets keep their own ports)
@@ -647,6 +648,11 @@ def load_config(path: str | Path) -> NodeConfig:
         history_name = None
     elif not isinstance(history_name, str):
         raise ConfigError("history_file must be a file name (default history.jsonl), or empty to keep the readings in memory only")
+    trend_name = raw.get("trend_file", "trend.jsonl")
+    if trend_name in (None, "", False):
+        trend_name = None
+    elif not isinstance(trend_name, str):
+        raise ConfigError("trend_file must be a file name (default trend.jsonl), or empty to keep no hourly summary")
     audit_max_mb, bench_rows = raw.get("audit_max_mb", 20), raw.get("benchmarks_max_rows", 500)
     if isinstance(audit_max_mb, bool) or not isinstance(audit_max_mb, int) or not 0 <= audit_max_mb <= 10_000:
         raise ConfigError("audit_max_mb must be a whole number of MB between 0 (never archived) and 10000 (default 20)")
@@ -922,6 +928,7 @@ def load_config(path: str | Path) -> NodeConfig:
         model_metrics=model_metrics,
         history_interval_seconds=history_interval,
         history_hours=history_hours,
+        trend_file=(base / trend_name).resolve() if trend_name else None,
         history_file=(base / history_name).resolve() if history_name else None,
         pcie_warn_per_hour=pcie_warn,
         pcie_file=(base / pcie_name).resolve() if pcie_name else None,

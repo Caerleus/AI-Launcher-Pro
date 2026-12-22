@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from collections import deque
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .statefile import archive, archived, last_lines
+from .statefile import archive, archived, ends_with_newline, last_lines
 
 log = logging.getLogger(__name__)
 _SECRET_WORDS = ("token", "password", "secret", "key", "authorization")
@@ -50,13 +49,10 @@ class AuditLog:
     def _append(self, text: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._rotate()
-        with self.path.open("ab+") as f:
-            if not self._checked_end:
-                if f.seek(0, os.SEEK_END):
-                    f.seek(-1, os.SEEK_END)
-                    if f.read(1) != b"\n":
-                        text = "\n" + text                   # the cut line stays by itself: this one must be readable
-                self._checked_end = True
+        if not self._checked_end:
+            text = text if ends_with_newline(self.path) else "\n" + text       # a cut line stays by itself: this one must be readable
+            self._checked_end = True
+        with self.path.open("ab") as f:
             f.write(text.encode("utf-8"))
 
     def record(self, *, source: str, action: str, args: dict, ok: bool, error: str | None = None, client: str | None = None) -> None:

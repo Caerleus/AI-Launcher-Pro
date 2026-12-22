@@ -14,14 +14,16 @@ from pathlib import Path
 from typing import Callable
 
 from .statefile import READABLE, write_text
+from .trend import Trend
 
 MAX_POINTS = 720                           # one hour at 5 s, five hours at 25 s: the oldest points are dropped
 
 
 class History:
-    def __init__(self, interval: float, max_points: int = MAX_POINTS, clock: Callable[[], float] = time.time, path: Path | str | None = None):
+    def __init__(self, interval: float, max_points: int = MAX_POINTS, clock: Callable[[], float] = time.time, path: Path | str | None = None, trend: Trend | None = None):
         self.interval, self._clock = interval, clock
         self.max_points = max_points
+        self.trend = trend                                  # the hourly summary, kept for good
         self.path = Path(path) if path else None
         self._points: deque[tuple[float, dict]] = deque(maxlen=max_points)
         self._lock = threading.Lock()
@@ -70,6 +72,8 @@ class History:
             if self._waiting_for is not None and now >= self._waiting_for:
                 self._load()                                # the clock is right again
             self._points.append((now, clean))
+            if self.trend is not None and self._waiting_for is None and self.trend.due(now):
+                self.trend.update(self._points, now)
             if self.path:
                 if self._appended >= self.max_points and self._waiting_for is None:       # the file holds about twice the window: rewrite it with the window only
                     self._rewrite()

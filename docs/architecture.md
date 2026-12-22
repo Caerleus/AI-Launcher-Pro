@@ -21,6 +21,7 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 | `executor.py` | The only place that runs commands: argument lists, never a shell. Tests swap in a fake |
 | `permissions.py` | Levels (0 read, 1 preset, 2 recipe) and modes (`read_only`, `operational`) |
 | `audit.py` | Append-only JSON lines of every call; secrets are masked; moved to `archive_dir` by size (`audit_max_mb`); a line that cannot be written goes to the node's log and `node_status` warns |
+| `trend.py` | One line per hour (lowest, average, highest of each reading, and which card was behind each GPU number), kept for good in `trend_file` |
 | `statefile.py` | The one way the small state files are written (temporary file and rename) and the end of a log is read; the archive (`archive_dir`), where full logs are moved and never deleted |
 | `presets.py` | One validated YAML file per model; launch arguments come only from here |
 | `inventory.py` | CPU (AVX flags), memory, interfaces (MAC, speed, IPv6 state) from `/proc` and `/sys` |
@@ -48,7 +49,7 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 
 | Level | Examples | Rule |
 |---|---|---|
-| 0 read | `node_info`, `node_inventory`, `node_status`, `node_system`, `node_disks`, `node_inference`, `node_history`, `node_pcie`, `node_gpu_health`, `node_fans`, `model_search`, `model_load_options`, `model_load_preview`, `node_logs`, `node_network`, `node_gpu`, `node_containers`, `node_images`, `node_ports`, `node_processes`, `preset_list`, `preset_log`, `profile_list`, `node_identity`, `node_peers`, `job_result`, `audit_tail`, `audit_history`, `archive_list` | always allowed |
+| 0 read | `node_info`, `node_inventory`, `node_status`, `node_system`, `node_disks`, `node_inference`, `node_history`, `node_trend`, `node_pcie`, `node_gpu_health`, `node_fans`, `model_search`, `model_load_options`, `model_load_preview`, `node_logs`, `node_network`, `node_gpu`, `node_containers`, `node_images`, `node_ports`, `node_processes`, `preset_list`, `preset_log`, `profile_list`, `node_identity`, `node_peers`, `job_result`, `audit_tail`, `audit_history`, `archive_list` | always allowed |
 | 1 preset | `preset_load_start`, `model_load_start`, `preset_stop`, `profile_load_start`, `profile_stop`, `profile_save`, `profile_trash`, `node_wake`, `node_shutdown`, `node_shutdown_cancel`, `node_suspend`, `node_benchmark_start`, `archive_trash` | only in `operational` mode |
 | 2 recipe | `recipe_apply` | `operational` mode AND `recipes_enabled: true` (which needs a token); two-phase plan, see "Recipes" |
 | 3 shell | `shell_run`, a free shell as the node's user | `operational` AND `shell_access: true` (see below) |
