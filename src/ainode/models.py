@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import threading
@@ -38,6 +39,31 @@ CONTAINER_MODELS = "/models/"                    # where a model container sees 
 def _paths_in(words) -> list[str]:
     """The absolute paths among some words: a word of its own (`--mmproj /models/x.gguf`), or what follows its `=` (`--model-draft=/models/x.gguf`)."""
     return [v for v in (w.partition("=")[2] if w.startswith("-") and "=" in w else w for w in words) if v.startswith("/")]
+
+
+def link_volumes(model_dir: str | Path, words) -> list[str]:
+    """The extra `--volume` values a model container needs for files of the model folder that are links. The container sees the folder as /models, and a link keeps pointing at
+    a path that does not exist in there (a model moved to another disk). For each file that `words` names under /models (and every shard of a split model) the real file alone
+    is mounted, read-only, at the place the link points to. A link that stays inside the folder needs nothing."""
+    root, names, volumes = Path(model_dir), [], {}
+    for path in _paths_in(words):
+        if not path.startswith(CONTAINER_MODELS):
+            continue
+        name = path[len(CONTAINER_MODELS):]
+        shard = _SHARD.match(name)
+        names += [f"{shard['stem']}-{n:05d}-of-{shard['total']}.gguf" for n in range(1, int(shard["total"]) + 1)] if shard else [name]
+    for name in dict.fromkeys(names):
+        inside, seen = posixpath.normpath(CONTAINER_MODELS + name), set()
+        while inside.startswith(CONTAINER_MODELS) and inside not in seen:
+            seen.add(inside)
+            host = root / inside[len(CONTAINER_MODELS):]
+            if not host.is_symlink():
+                break
+            inside = posixpath.normpath(posixpath.join(posixpath.dirname(inside), os.readlink(host)))
+        real = os.path.realpath(root / name)
+        if not inside.startswith(CONTAINER_MODELS) and os.path.isfile(real):
+            volumes[inside] = f"{real}:{inside}:ro"
+    return list(volumes.values())
 
 
 def uses(presets: dict[str, Preset], profiles: dict | None = None) -> dict[str, set[str]]:

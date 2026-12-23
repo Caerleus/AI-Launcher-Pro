@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import gpuid, inventory
+from . import gpuid, inventory, models
 from .config import ConfigError, NodeConfig, url_host
 from .inventory import LEVELS
 from .engines import EngineStore
@@ -219,6 +219,8 @@ class Launcher:
         node_args = ["-m", f"/models/{preset.file}", "--host", "0.0.0.0", "--port", "8080", "--ctx-size", str(chosen),
                      "--cache-type-k", cache.k, "--cache-type-v", cache.v, "--flash-attn", "on", "-ngl", "0" if backend == "cpu" else "99", "--jinja",
                      *(["--threads", str(self.cpu_threads(cpu))] if backend == "cpu" else []), "--parallel", "1", *(["--metrics"] if self.config.model_metrics else [])]
+        for volume in models.link_volumes(model_dir, [*node_args, *preset.args, *extras.args]):      # a model moved to another disk and linked here
+            argv += ["--volume", volume]
         argv += ["--detach=true", image, engine or ENGINE_BINARY, *node_args, *preset.args, *extras.args]
         return LoadPlan(preset_id, gpu, cards, chosen, container, preset.port, model_dir, tuple(argv), image, preset.cpu_exclusive,
                         tuple(node_args), tuple(preset.args), tuple(extras.args), backend)

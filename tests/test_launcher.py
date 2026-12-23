@@ -1,6 +1,7 @@
 import pytest
 
 from ainode.launcher import BadRequest, Busy, LaunchError
+from ainode.models import link_volumes
 
 from conftest import FakeExecutor, ok
 from ainode.executor import CommandResult
@@ -64,6 +65,40 @@ def test_missing_model_file_is_reported(make_service, tmp_path):
         f.unlink()
     with pytest.raises(LaunchError, match="not found"):
         launcher.plan("example-model", "0")
+
+
+def volumes_of(plan):
+    return [plan.argv[i + 1] for i, x in enumerate(plan.argv) if x == "--volume"]
+
+
+def test_a_model_linked_from_another_disk_is_mounted_where_the_link_points(make_service, tmp_path):
+    _, launcher = svc_and_launcher(make_service)
+    file = tmp_path / "models" / launcher.presets["example-model"].file
+    other = tmp_path / "other-disk" / file.name
+    other.parent.mkdir()
+    file.rename(other)
+    file.symlink_to(other)
+    plan = launcher.plan("example-model", "0")
+    assert volumes_of(plan) == [f"{tmp_path / 'models'}:/models:ro", f"{other}:{other}:ro"]
+    assert plan.argv.index(f"{other}:{other}:ro") < plan.argv.index("--detach=true")          # an option of docker, not an argument of the engine
+
+
+def test_link_volumes_follows_relative_links_shards_and_draft_models(tmp_path):
+    models, away = tmp_path / "a" / "models", tmp_path / "away"
+    models.mkdir(parents=True)
+    away.mkdir()
+    for n in ("m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "draft.gguf"):
+        (away / n).write_bytes(b"x")
+    (models / "m-00001-of-00002.gguf").write_bytes(b"x")                                   # one shard is here, the other is a relative link out of the folder
+    (models / "m-00002-of-00002.gguf").symlink_to("../../away/m-00002-of-00002.gguf")
+    (models / "draft.gguf").symlink_to("alias.gguf")                                        # a link to a link
+    (models / "alias.gguf").symlink_to(away / "draft.gguf")
+    (models / "plain.gguf").write_bytes(b"x")
+    (models / "here.gguf").symlink_to("plain.gguf")
+    (models / "gone.gguf").symlink_to(away / "gone.gguf")
+    (models / "loop.gguf").symlink_to("loop.gguf")
+    words = ["-m", "/models/m-00001-of-00002.gguf", "--model-draft=/models/draft.gguf", "--mmproj", "/models/here.gguf", "--lora", "/models/gone.gguf", "--x", "/models/loop.gguf"]
+    assert link_volumes(models, words) == [f"{away}/m-00002-of-00002.gguf:/away/m-00002-of-00002.gguf:ro", f"{away}/draft.gguf:{away}/draft.gguf:ro"]
 
 
 # ── loading ───────────────────────────────────────────────────────────────────────────────────────

@@ -71,6 +71,7 @@
   .ctl { display: grid; gap: 10px; }
   .ctl .slot { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
   .ctl .slot .head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+  .ctl .slot .note { margin-top: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; }
   .ctl .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .ctl .steps { color: var(--muted); font-size: .9rem; }
   button:disabled { opacity: .5; cursor: not-allowed; }
@@ -635,8 +636,19 @@ function showModels(status, presets) {
 }
 
 // ── models by card: what runs where, and (when the owner allowed it) load and stop ──────────────
-const CTL = { choice: {}, working: false };
-function ctlNote(text, bad, id) { const n = $(id || "ctlMsg"); n.textContent = text || ""; n.style.color = bad ? "var(--crit)" : ""; }
+const CTL = { choice: {}, working: false, notes: {} };
+// `id` is the note to write in; "slot:<key>" is the note inside a card's or a profile's own box, remembered because the boxes are drawn again at every refresh
+function ctlNote(text, bad, id) {
+  if ((id || "").startsWith("slot:")) CTL.notes[id] = { text, bad };
+  const n = $(id || "ctlMsg"); if (!n) return;
+  n.hidden = false; n.textContent = text || ""; n.style.color = bad ? "var(--crit)" : "";
+}
+function slotNote(id) {
+  const n = el("div", "note"), was = CTL.notes[id];
+  n.id = id; n.setAttribute("role", "status"); n.hidden = !was;
+  if (was) { n.textContent = was.text; n.style.color = was.bad ? "var(--crit)" : ""; }
+  return n;
+}
 async function ctlAct(action, args) {
   const r = await fetch("/ui/act", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-AINode-UI": "1" }, body: JSON.stringify({ action, args }) });
   const j = await r.json().catch(() => ({}));
@@ -671,8 +683,8 @@ function ctlSlot(key, title, sub, running, allowed, may) {
     slot.append(el("div", "none", "No preset is set up for this card (\"Load any model\" below can use it)."));
     if (may && running.length) {                                              // what runs here still needs its Stop, preset file or not
       const acts = el("div", "acts"), stop = el("button", "", "Stop"); stop.disabled = CTL.working;
-      stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }));
-      acts.append(stop); slot.append(acts);
+      stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }, "slot:" + key));
+      acts.append(stop); slot.append(acts, slotNote("slot:" + key));
     }
     return slot;
   }
@@ -685,12 +697,12 @@ function ctlSlot(key, title, sub, running, allowed, may) {
     const load = el("button", "primary", "Load"), stop = el("button", "", "Stop");
     load.disabled = stop.disabled = CTL.working; stop.hidden = !running.length;
     load.addEventListener("click", () => ctlRun("Load " + sel.value + " on " + title,
-      "Load " + sel.value + " on " + title + "?" + (running.length ? " This stops " + running.map(c => c.preset).join(", ") + " first." : "") + " A model can take a minute or more to answer.", "preset_load_start", { preset: sel.value, gpu: key }));
-    stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }));
+      "Load " + sel.value + " on " + title + "?" + (running.length ? " This stops " + running.map(c => c.preset).join(", ") + " first." : "") + " A model can take a minute or more to answer.", "preset_load_start", { preset: sel.value, gpu: key }, "slot:" + key));
+    stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }, "slot:" + key));
     acts.append(load, stop);
   }
   if (here.length) { const log = el("button", "", "Log"); log.addEventListener("click", () => { $("logPreset").value = here[0].preset; showLog(); $("logCard").scrollIntoView({ block: "nearest" }); }); acts.append(log); }
-  slot.append(acts);
+  slot.append(acts, slotNote("slot:" + key));
   return slot;
 }
 function showControl(info, status, presets, profiles) {
@@ -721,13 +733,13 @@ function showControl(info, status, presets, profiles) {
     if (may) {
       const acts = el("div", "acts"), load = el("button", "primary", "Load profile"), stop = el("button", "", "Stop profile");
       load.disabled = stop.disabled = CTL.working;
-      load.addEventListener("click", () => ctlRun("Load profile " + p.id, "Load profile " + p.id + "? It stops what runs on the cards it uses, then loads each model in turn (a few minutes).", "profile_load_start", { profile: p.id }));
-      stop.addEventListener("click", () => ctlRun("Stop profile " + p.id, "Stop the models of profile " + p.id + "?", "profile_stop", { profile: p.id }));
+      load.addEventListener("click", () => ctlRun("Load profile " + p.id, "Load profile " + p.id + "? It stops what runs on the cards it uses, then loads each model in turn (a few minutes).", "profile_load_start", { profile: p.id }, "slot:profile:" + p.id));
+      stop.addEventListener("click", () => ctlRun("Stop profile " + p.id, "Stop the models of profile " + p.id + "?", "profile_stop", { profile: p.id }, "slot:profile:" + p.id));
       const edit = el("button", "", "Edit"), gone = el("button", "", "Remove");
       edit.disabled = gone.disabled = CTL.working;
       edit.addEventListener("click", () => profOpen(p));
       gone.addEventListener("click", () => profRemove(p));
-      acts.append(load, stop, edit, gone); slot.append(acts);
+      acts.append(load, stop, edit, gone); slot.append(acts, slotNote("slot:profile:" + p.id));
     }
     profs.append(slot);
   });
