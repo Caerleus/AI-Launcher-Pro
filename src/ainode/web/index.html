@@ -705,6 +705,12 @@ function ctlSlot(key, title, sub, running, allowed, may) {
   slot.append(acts, slotNote("slot:" + key));
   return slot;
 }
+function ctlAbsent(g) {                                                        // a card that was taken out: its number is reserved, nothing to load on it
+  const slot = el("div", "slot"), head = el("div", "head");
+  head.append(el("strong", "", "GPU " + g.card), el("span", "tag", "not installed"));
+  slot.append(head, el("div", "none", "The presets that use it will work again when a card is back: press Update hardware and restart the node."));
+  return slot;
+}
 function showControl(info, status, presets, profiles) {
   const box = $("control");
   if (failed(box, status)) return;
@@ -718,7 +724,7 @@ function showControl(info, status, presets, profiles) {
   const kids = [];
   if (!may) kids.push(el("div", "note", info.mode !== "operational" ? "This node is in " + info.mode + " mode: it can show what runs where, not change it." : "Loading and stopping from this page is off. The owner can allow it with ui_control: true in config.yaml (a token is required); an MCP client can always do it."));
   const slots = el("div", "ctl");
-  cards.forEach(g => slots.append(ctlSlot(String(g.card), "GPU " + g.card, [g.name, g.total_mb != null ? Math.round(g.total_mb / 1024) + " GB" : null].filter(Boolean).join(" · "), on(String(g.card)).filter(c => !(c.gpus || []).includes("cpu")), allows(String(g.card)), may)));
+  cards.forEach(g => slots.append(g.installed === false ? ctlAbsent(g) : ctlSlot(String(g.card), "GPU " + g.card, [g.name, g.total_mb != null ? Math.round(g.total_mb / 1024) + " GB" : null].filter(Boolean).join(" · "), on(String(g.card)).filter(c => !(c.gpus || []).includes("cpu")), allows(String(g.card)), may)));
   if (cards.length > 1 && list.some(p => (p.gpus || []).includes("both"))) slots.append(ctlSlot("both", "All cards together", "a model split over the cards", containers.filter(c => (c.gpus || []).length > 1), allows("both"), may));
   if (list.some(p => (p.gpus || []).includes("cpu"))) slots.append(ctlSlot("cpu", "CPU", "no GPU memory used", on("cpu"), allows("cpu"), may));
   if (!slots.children.length) slots.append(el("div", "none", "No GPU is configured on this node."));
@@ -1339,7 +1345,7 @@ async function updateHardware() {
   CTL.working = true; ctlNote("Updating the hardware...", false, "hwMsg");
   try {
     const r = await ctlAct("hardware_update", {});
-    ctlNote(r.changed ? r.note : "Hardware is already up to date: nothing changed.", false, "hwMsg");
+    ctlNote((r.changed ? r.note : "Hardware is already up to date: nothing changed.") + (r.missing && r.missing.length ? " Not in this machine: GPU " + r.missing.map(m => m.split(":")[0]).join(", ") + "." : ""), false, "hwMsg");
   } catch (e) { ctlNote("Update hardware failed: " + e.message, true, "hwMsg"); }
   finally { CTL.working = false; refresh(); }
 }

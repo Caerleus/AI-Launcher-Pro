@@ -4,6 +4,7 @@ import yaml
 
 from ainode import hwconfig
 from ainode.config import ConfigError, load_config
+from ainode.launcher import BadRequest
 from conftest import write_config
 
 
@@ -59,11 +60,30 @@ def test_write_follows_a_moved_card_node_once_and_a_second_run_changes_nothing(t
     assert not again.changed and again.backup is None and path.read_text(encoding="utf-8") == before
 
 
-def test_a_configured_card_that_is_gone_is_kept_and_reported_never_removed():
-    gpus, result = hwconfig.plan({"0": ["/dev/dri/renderD128"], "1": ["/dev/dri/renderD130"]}, [amd("/dev/dri/renderD128")])
-    assert "1" in gpus and gpus["1"] == ["/dev/dri/renderD130"]
-    assert result.missing == ["1: /dev/dri/renderD130"]
-    assert not result.changed
+def test_a_card_that_is_gone_keeps_its_number_is_marked_and_comes_back():
+    here, both = [amd("/dev/dri/renderD128")], [amd("/dev/dri/renderD128"), amd("/dev/dri/renderD130", pci="0000:46:00.0")]
+    gpus, result = hwconfig.plan({"0": ["/dev/dri/renderD128"], "1": ["/dev/dri/renderD130"]}, here)
+    assert gpus == {"0": ["/dev/dri/renderD128"], "1": {"backend": "rocm", "devices": ["/dev/dri/renderD130"], "installed": False}}
+    assert result.changed and result.missing == ["1: /dev/dri/renderD130"] and result.marked == ["1: not installed"]
+    again, result = hwconfig.plan(gpus, here)
+    assert again == gpus and not result.changed and result.missing == ["1: /dev/dri/renderD130"]
+    back, result = hwconfig.plan(gpus, both)
+    assert back["1"] == {"backend": "rocm", "devices": ["/dev/dri/renderD130"]} and result.changed and result.marked == ["1: back"] and not result.missing
+
+
+def test_the_mark_is_written_and_nothing_runs_on_a_card_that_is_not_there(make_service, tmp_path):
+    svc = make_service(gpus={"0": ["/dev/dri/renderD128"], "1": {"backend": "rocm", "devices": ["/dev/dri/renderD130"], "installed": False}, "2": ["/dev/dri/renderD129"]})
+    assert svc.config.absent_cards() == {"1"}
+    assert svc.launcher._cards("both") == ("0", "2") and svc.launcher._cards("2") == ("2",)
+    for choice in ("1", "0,1"):
+        with pytest.raises(BadRequest, match="GPU 1 is not installed"):
+            svc.launcher._cards(choice)
+    row = next(g for g in svc.node_status()["gpus"] if g["card"] == "1")
+    assert row["available"] is False and row["installed"] is False
+    assert not [w for w in svc.node_status()["warnings"] if "GPU 1" in w]
+    f = tmp_path / "hw.yaml"
+    f.write_text(hwconfig.render_block({"1": {"backend": "rocm", "devices": ["/dev/dri/renderD130"], "installed": False}}, []))
+    assert yaml.safe_load(f.read_text())["gpus"]["1"]["installed"] is False
 
 
 def test_nvidia_cards_are_numbered_by_pci_address_and_a_known_index_is_kept():

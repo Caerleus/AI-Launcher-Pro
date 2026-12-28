@@ -62,6 +62,10 @@ def read_sysfs_gpu(sys_root: Path, devices: tuple[str, ...]) -> dict | None:
     return None
 
 
+# the reading of a card marked `installed: false`
+NOT_INSTALLED = {"available": False, "installed": False, "reason": "not installed in this machine: its number is kept for the presets that use it", **_EMPTY}
+
+
 class GpuBackend:
     name = ""
 
@@ -243,8 +247,8 @@ def backend_for(name: str, config: NodeConfig, executor: Executor, sys_root: Pat
 
 
 def backends_in_use(config: NodeConfig, executor: Executor, sys_root: Path | str = "/sys", host_root: Path | str = "/") -> list[tuple[GpuBackend, list[str]]]:
-    """Each backend that has at least one configured card, with its cards in order."""
+    """Each backend that has at least one configured card, with its cards in order. A card marked `installed: false` is left out: there is nothing to read or check."""
     groups: dict[str, list[str]] = {}
-    for card in sorted(config.gpus, key=int):
+    for card in sorted(set(config.gpus) - config.absent_cards(), key=int):
         groups.setdefault(config.spec_for(card).backend, []).append(card)
     return [(backend_for(name, config, executor, sys_root, host_root), cards) for name, cards in groups.items()]

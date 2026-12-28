@@ -323,6 +323,7 @@ class GpuSpec:
     backend: str = "rocm"
     devices: tuple[str, ...] = ()
     index: int | None = None
+    installed: bool = True                       # false: the card was taken out. Its number stays reserved for the presets that name it, and nothing runs on it
 
 
 @dataclass(frozen=True)
@@ -419,6 +420,10 @@ class NodeConfig:
     fans_state_file: Path | None = Path("/run/ainode-fans/state.json")   # the file the fan daemon (fans/ainode-fans) writes and the node reads; empty = do not read it
     fans_state_max_age_s: int = 60               # a daemon state older than this means the daemon has stopped (node_status warns)
     base_dir: Path = Path(".")                   # the folder of config.yaml (where service.log lives on Windows)
+
+    def absent_cards(self) -> frozenset[str]:
+        """The configured cards that are not in the machine now (`installed: false`)."""
+        return frozenset(k for k in self.gpus if not self.spec_for(k).installed)
 
     def spec_for(self, card: str) -> GpuSpec:
         """The backend and hand-over of one card; a card without an entry in gpu_specs (a hand-built config) is a rocm card."""
@@ -558,9 +563,12 @@ def _parse_gpu(key: str, entry: object) -> GpuSpec:
         return GpuSpec("rocm", _device_files(key, entry))
     if not isinstance(entry, dict):
         raise ConfigError(f"gpus.{key} must be a list of device files, or a mapping with 'backend' and 'devices' (or 'index' for nvidia)")
-    unknown = sorted(set(entry) - {"backend", "devices", "index"})
+    unknown = sorted(set(entry) - {"backend", "devices", "index", "installed"})
     if unknown:
-        raise ConfigError(f"gpus.{key}: unknown key(s) {', '.join(map(str, unknown))} (allowed: backend, devices, index)")
+        raise ConfigError(f"gpus.{key}: unknown key(s) {', '.join(map(str, unknown))} (allowed: backend, devices, index, installed)")
+    installed = entry.get("installed", True)
+    if not isinstance(installed, bool):
+        raise ConfigError(f"gpus.{key}.installed must be true or false (false: the card was taken out, its number stays reserved)")
     backend = entry.get("backend")
     if backend not in BACKENDS:
         raise ConfigError(f"gpus.{key}.backend must be one of: {', '.join(BACKENDS)}")
@@ -570,11 +578,11 @@ def _parse_gpu(key: str, entry: object) -> GpuSpec:
             raise ConfigError(f"gpus.{key}: an nvidia card is chosen by 'index', not by 'devices' (no /dev/dri is handed over)")
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             raise ConfigError(f"gpus.{key}.index must be the card number shown by nvidia-smi (0, 1, ...)")
-        return GpuSpec("nvidia", (), index)
+        return GpuSpec("nvidia", (), index, installed)
     if "index" in entry:
         raise ConfigError(f"gpus.{key}: 'index' is only for backend nvidia; use 'devices' for {backend}")
     prefix = "/dev/" if backend == "rocm" else "/dev/dri/"
-    return GpuSpec(backend, _device_files(key, entry.get("devices"), prefix))
+    return GpuSpec(backend, _device_files(key, entry.get("devices"), prefix), installed=installed)
 
 
 def load_config(path: str | Path) -> NodeConfig:

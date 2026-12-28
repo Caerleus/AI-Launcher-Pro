@@ -169,7 +169,13 @@ class Launcher:
         return f"{self.config.container_prefix}{preset_id}"
 
     def _cards(self, gpu: str) -> tuple[str, ...]:
-        return cards_for(gpu, sorted(self.config.gpus, key=int))
+        """The cards behind a choice, all of them in the machine: 'both' means the installed ones, and a card that was taken out is refused by name."""
+        absent = self.config.absent_cards()
+        cards = cards_for(gpu, sorted(set(self.config.gpus) - absent if gpu == "both" else self.config.gpus, key=int))
+        gone = [c for c in cards if c in absent]
+        if gone:
+            raise BadRequest(f"GPU {', '.join(gone)} is not installed in this machine (config.yaml: installed: false). When it is back, run Update hardware and restart the node")
+        return cards
 
     def plan(self, preset_id: str, gpu: str, context: int | None = None) -> LoadPlan:
         preset = self.presets.get(preset_id)

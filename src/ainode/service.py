@@ -295,6 +295,8 @@ class NodeService:
                 rows[card] = {"card": card, "backend": backend.name, **reading}
             if backend.name == "rocm":
                 vram, result = backend.last_vram, backend.last_result
+        for card in self.config.absent_cards():
+            rows[card] = {"card": card, "backend": self.config.spec_for(card).backend, **gpubackends.NOT_INSTALLED}
         return [rows[c] for c in sorted(rows, key=int)], vram, result
 
     @action(Level.READ)
@@ -432,7 +434,7 @@ class NodeService:
         lt = self.config.gpu_health.load_test
         if lt is None or self._win:
             return {}
-        addresses = {card: gpuid.address_of(self._sys, self.config.gpus[card]) for card in sorted(self.config.gpus, key=int) if self.config.spec_for(card).backend != "cpu"}
+        addresses = {card: gpuid.address_of(self._sys, self.config.gpus[card]) for card in sorted(set(self.config.gpus) - self.config.absent_cards(), key=int) if self.config.spec_for(card).backend != "cpu"}
         results: dict[str, dict] = {}
         untested: dict[str, str] = {}                         # config key -> why: a card nobody could test must not pass for a healthy one
         skipped: dict[str, str] = {}                          # PCI address -> why it was left alone this time
@@ -446,7 +448,7 @@ class NodeService:
                                 skipped[address] = "a model was using this card"
                             elif not taken and address is None:
                                 untested[card] = (f"config.yaml gpus '{card}' ({', '.join(self.config.gpus[card])}) matches no GPU of this machine, so the load test did not run on it: "
-                                                  f"run `ainode hardware --config config.yaml --write`")
+                                                  f"if it was taken out, press Update hardware (or run `ainode hardware --config config.yaml --write`) and restart the node")
                             elif address:
                                 results[address] = self._load_test_card(card, address, lt)
                     except Busy as e:
@@ -1310,7 +1312,8 @@ class NodeService:
     @action(Level.PRESET)
     def hardware_update(self) -> dict:
         """Look for the GPUs again and write them into config.yaml: the block between the `# BEGIN hardware` and `# END hardware` lines (the rest of the file is kept,
-        a backup is made). A card a preset uses keeps its number; a configured card not found here is kept and reported. Nothing restarts: the node reads
+        a backup is made). A card a preset uses keeps its number; a configured card not found here is marked `installed: false`
+        (its number stays reserved, nothing is loaded on it; the mark goes when the card is back) and listed in `missing`. Nothing restarts: the node reads
         config.yaml at start, so the change applies after a restart."""
         if self._win:
             raise ActionFailed("the hardware is not read on Windows yet")
@@ -1321,7 +1324,7 @@ class NodeService:
             result = hwconfig.write(self.config.config_file, found)
         except ConfigError as e:
             raise ActionFailed(str(e)) from None
-        return {"changed": result.changed, "added": result.added, "updated": result.updated, "kept": result.kept, "missing": result.missing, "notes": result.notes,
+        return {"changed": result.changed, "added": result.added, "updated": result.updated, "kept": result.kept, "missing": result.missing, "marked": result.marked, "notes": result.notes,
                 "backup": str(result.backup) if result.backup else None,
                 "note": ("Hardware updated in config.yaml. Restart the node for the change to apply, then reload this page." if result.changed
                          else "Hardware is already up to date: nothing changed.")}

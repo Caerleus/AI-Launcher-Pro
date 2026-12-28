@@ -2,7 +2,8 @@
 
 Only the block between the two marker lines is ours, and a top-level `gpus:` written by hand outside it is replaced (the backup keeps it).
 A card that a preset already uses keeps its number, so a preset never moves to another card; a new card gets the next free number.
-A configured card that is not on this machine is kept and reported, never removed. The CPU is not written: `cpu_threads` left out already
+A configured card that is not on this machine is never removed: it is marked `installed: false`, so its number stays reserved for the presets and profiles that name it
+and nothing tries to use it; the mark goes away by itself when the card is back. The CPU is not written: `cpu_threads` left out already
 means physical cores - 1 at every start. A backup of config.yaml is kept, and the new file is checked with the config loader before it replaces the old one.
 """
 from __future__ import annotations
@@ -28,7 +29,8 @@ class Update:
     added: list[str] = field(default_factory=list)      # new card numbers and what they are
     updated: list[str] = field(default_factory=list)    # configured cards whose card node moved (the kernel renumbers /dev/dri/cardN when a card is moved or removed)
     kept: list[str] = field(default_factory=list)       # configured cards found on this machine, unchanged
-    missing: list[str] = field(default_factory=list)    # configured cards not found here: kept in the file, never removed
+    missing: list[str] = field(default_factory=list)    # configured cards not found here: marked `installed: false`, never removed
+    marked: list[str] = field(default_factory=list)     # the cards whose `installed` mark changed in this run
     notes: list[str] = field(default_factory=list)      # cards seen but not used, and why
     backup: Path | None = None
 
@@ -52,6 +54,13 @@ _CARD = re.compile(r"/dev/dri/card\d+")
 
 def _with_devices(entry, devices: list[str]):
     return list(devices) if isinstance(entry, list) else {**entry, "devices": list(devices)}
+
+
+def _mark(entry, present: bool):
+    """The entry with `installed: false` when the card is not here, without it when it is."""
+    if present:
+        return {k: v for k, v in entry.items() if k != "installed"} if isinstance(entry, dict) else entry
+    return {**(entry if isinstance(entry, dict) else {"backend": "rocm", "devices": list(entry)}), "installed": False}
 
 
 def _follow_card_node(entry, found: dict) -> str | None:
@@ -106,21 +115,26 @@ def plan(raw_gpus, found: list[dict]) -> tuple[dict, Update]:
             result.added.append(f"{next_key}: {backend} card {label}")
         next_key += 1
 
-    for key, entry in gpus.items():
+    for key, entry in list(gpus.items()):
         index = _nvidia_index(entry)
         present = f"nvidia:{index}" in here if index is not None else any(d in here for d in _devices(entry))
+        marked = _mark(entry, present)
+        if marked != entry and not (present and entry.get("installed") is True):
+            gpus[key] = marked
+            result.marked.append(f"{key}: {'back' if present else 'not installed'}")
         if not present:
             result.missing.append(f"{key}: {', '.join(_devices(entry)) or 'nvidia card ' + str(index)}")
-    result.changed = bool(result.added or result.updated)
+    result.changed = bool(result.added or result.updated or result.marked)
     return gpus, result
 
 
 def _flow(entry) -> str:
     if isinstance(entry, list):
         return "[" + ", ".join(entry) + "]"
+    off = ", installed: false" if entry.get("installed") is False else ""
     if _nvidia_index(entry) is not None:
-        return f"{{backend: nvidia, index: {entry['index']}}}"
-    return f"{{backend: {entry['backend']}, devices: [{', '.join(entry['devices'])}]}}"
+        return f"{{backend: nvidia, index: {entry['index']}{off}}}"
+    return f"{{backend: {entry['backend']}, devices: [{', '.join(entry['devices'])}]{off}}}"
 
 
 def render_block(gpus: dict, notes: list[str]) -> str:
@@ -194,7 +208,7 @@ def write(config_path: Path, found: list[dict], *, dry_run: bool = False) -> Upd
 
 def describe(result: Update, dry_run: bool) -> str:
     lines = []
-    for title, items in (("Added", result.added), ("Card node moved (config.yaml follows it)", result.updated), ("Kept", result.kept), ("Configured but not found on this machine (kept in the file)", result.missing), ("Seen but not used", result.notes)):
+    for title, items in (("Added", result.added), ("Card node moved (config.yaml follows it)", result.updated), ("Kept", result.kept), ("Not in this machine (marked `installed: false`; the number stays reserved for the presets that use it)", result.missing), ("Seen but not used", result.notes)):
         if items:
             lines.append(f"{title}:")
             lines += [f"  {i}" for i in items]
