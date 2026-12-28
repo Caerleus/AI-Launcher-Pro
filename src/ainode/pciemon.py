@@ -13,6 +13,7 @@ from collections import deque
 from pathlib import Path
 
 from .alerts import warning
+from . import gpuid
 from .statefile import READABLE, write_text
 
 KINDS = ("correctable", "nonfatal", "fatal")
@@ -46,7 +47,7 @@ def kind_of(class_text: str | None) -> str:
         return "other"
 
 
-def read_devices(sys: Path = Path("/sys")) -> dict[str, dict]:
+def read_devices(sys: Path = Path("/sys"), unread: frozenset[str] = frozenset()) -> dict[str, dict]:
     """address -> {"kind", "vendor", "device", "correctable": {...}, "nonfatal": {...}, "fatal": {...}} for every device that has at least one AER file."""
     out: dict[str, dict] = {}
     try:
@@ -54,6 +55,8 @@ def read_devices(sys: Path = Path("/sys")) -> dict[str, dict]:
     except OSError:
         return out
     for d in folders:
+        if d.name in unread:
+            continue
         counters = {k: parse_counters(_read(d / f"aer_dev_{k}")) for k in KINDS}
         if not any(counters.values()):
             continue
@@ -72,7 +75,8 @@ class AerTracker:
     """
 
     def __init__(self, sys: Path = Path("/sys"), interval: int = 3600, window_hours: int = 24, warn_per_hour: int = 20, clock=time.time,
-                 path: Path | str | None = None):
+                 path: Path | str | None = None, no_read: tuple[str, ...] = ()):
+        self.no_read = tuple(no_read)                    # gpu_no_read: cards that are never read
         self.sys, self.interval, self.warn_per_hour, self._clock = sys, max(1, interval), warn_per_hour, clock
         self._keep = max(2, window_hours * 3600 // self.interval + 1)
         self._samples: deque[tuple[float, dict[str, dict[str, int]]]] = deque(maxlen=self._keep)
@@ -115,7 +119,7 @@ class AerTracker:
         with self._lock:
             if self._samples and not force and now - self._samples[-1][0] < self.interval:
                 return False
-            self._devices = read_devices(self.sys)
+            self._devices = read_devices(self.sys, gpuid.unread_addresses(self.sys, self.no_read))
             tot = {a: totals(e) for a, e in self._devices.items()}
             self._samples.append((now, tot))
             if self.path:
@@ -146,7 +150,7 @@ class AerTracker:
         self.poll()
         with self._lock:
             if not self._devices:                  # after a restart the samples come back from the file but the list does not: read it now (no new sample)
-                self._devices = read_devices(self.sys)
+                self._devices = read_devices(self.sys, gpuid.unread_addresses(self.sys, self.no_read))
             devices = []
             for addr, e in self._devices.items():
                 now_totals = totals(e)

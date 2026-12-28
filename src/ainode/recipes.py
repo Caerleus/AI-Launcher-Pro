@@ -459,8 +459,14 @@ def _amd_draft(ctx: Context, p: dict) -> Draft:
         missing.append(f"the node's user ({user}) is not in the group(s) {', '.join(absent)}: the steps below add {user} to video and render (then restart the service); "
                        f"by hand: sudo usermod -aG video,render {user}")
         groups_missing = True
-    smi = ctx.executor.run(["rocm-smi", "--showid"])
-    if smi.ok:
+    if ctx.config.unread(ctx.sys_root):
+        smi = None
+        done.append("rocm-smi not run: it would read the card named in gpu_no_read")
+    else:
+        smi = ctx.executor.run(["rocm-smi", "--showid"])
+    if smi is None:
+        pass
+    elif smi.ok:
         done.append("rocm-smi runs")
     else:
         missing.append("rocm-smi does not run: ROCm's tools are not installed (the node can still start models, but it cannot read the card's memory)")

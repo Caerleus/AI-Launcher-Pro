@@ -56,12 +56,19 @@ def read_sysfs_gpu(sys_root: Path, devices: tuple[str, ...]) -> dict | None:
         temp = next((v for p in sorted(base.glob("hwmon/hwmon*/temp1_input")) if (v := _first_number(p)) is not None), None)
         power = next((v for name in ("power1_average", "power1_input") for p in sorted(base.glob(f"hwmon/hwmon*/{name}"))
                       if (v := _first_number(p)) is not None), None)
-        return {"total_mb": total // (1024 * 1024) if total is not None else None, "used_mb": used // (1024 * 1024) if used is not None else None,
+        temps = {}
+        for label in sorted(base.glob("hwmon/hwmon*/temp*_label")):
+            value = _first_number(label.with_name(label.name.replace("_label", "_input")))
+            if value is not None:
+                temps[{"mem": "memory"}.get(name := label.read_text().strip(), name)] = round(value / 1000, 1)
+        return {**({"temperatures_c": temps} if temps else {}), "total_mb": total // (1024 * 1024) if total is not None else None, "used_mb": used // (1024 * 1024) if used is not None else None,
                 "temperature_c": round(temp / 1000, 1) if temp is not None else None, "utilization_pct": _first_number(base / "gpu_busy_percent"),
                 "power_w": round(power / 1_000_000, 1) if power is not None else None}
     return None
 
 
+# the reading of a card named in `gpu_no_read`
+NOT_READ = {"available": False, "read": False, "reason": "not read on purpose (gpu_no_read in config.yaml): models can still be loaded on it", **_EMPTY}
 # the reading of a card marked `installed: false`
 NOT_INSTALLED = {"available": False, "installed": False, "reason": "not installed in this machine: its number is kept for the presets that use it", **_EMPTY}
 
@@ -110,6 +117,9 @@ class RocmBackend(GpuBackend):
         return [*args, "--group-add", "video", *(["--group-add", "render"] if self.config.rocm_render_group else [])]
 
     def read(self, cards):
+        if self.config.unread(self.sys_root):                   # rocm-smi opens every AMD card, whatever it is asked: with one that must not be read, the others are read from sysfs
+            self.last_vram = self.last_result = None
+            return {c: self._sysfs_row(c) for c in cards}
         r = self.last_result = self.executor.run(ROCM_QUERY)
         if not r.ok:
             self.last_vram = None
@@ -119,6 +129,13 @@ class RocmBackend(GpuBackend):
         table = hardware.parse_rocm_smi(text)
         rows = hardware.parse_rocm_bus(text)
         return {c: self._row(c, table, rows) for c in cards}
+
+    def _sysfs_row(self, card: str) -> dict:
+        row = read_sysfs_gpu(self.sys_root, self.config.gpus[card])
+        if row is None:
+            return {"available": False, "reason": f"{', '.join(self.config.gpus[card])} matches no GPU of this machine", **_EMPTY}
+        hottest = max(row["temperatures_c"].values()) if row.get("temperatures_c") else row["temperature_c"]
+        return {"available": True, **_EMPTY, **row, "temperature_c": hottest}
 
     def _row(self, card: str, table: dict[str, dict], rows: dict[str, str]) -> dict:
         """The row of one configured card, found by its PCI address: rocm-smi numbers the cards that are there, so with one taken out its numbers are not the ones of config.yaml."""
@@ -135,6 +152,8 @@ class RocmBackend(GpuBackend):
         missing = self._missing_devices(cards) + ([] if self._exists("/dev/kfd") else ["/dev/kfd"])
         checks.append(("gpu rocm devices", "warn" if missing else "ok",
                        f"not found: {', '.join(missing)}" if missing else f"device files present for GPU {', '.join(cards)}"))
+        if self.config.unread(self.sys_root):
+            return [*checks, ("gpu rocm-smi", "ok", "not run: it would read the card named in gpu_no_read; the other cards are read from /sys")]
         r = self.executor.run(ROCM_QUERY)
         checks.append(("gpu rocm-smi", "ok" if r.ok else "warn",
                        "runs" if r.ok else f"rocm-smi does not run ({r.stderr.strip() or 'not installed'}): memory of GPU {', '.join(cards)} will be unavailable"))
@@ -246,9 +265,39 @@ def backend_for(name: str, config: NodeConfig, executor: Executor, sys_root: Pat
     return SysfsBackend(name, config, executor, sys_root, host_root)
 
 
+def unread_cards(config: NodeConfig, sys_root: Path | str) -> set[str]:
+    """The configured cards named in `gpu_no_read`."""
+    unread = config.unread(sys_root)
+    return {k for k, files in config.gpus.items() if unread and gpuid.address_of(Path(sys_root), files) in unread}
+
+
+def sensors_command(config: NodeConfig, sys_root: Path | str) -> list[str] | None:
+    """`sensors` as it is, or limited to the chips that are not on a card of `gpu_no_read` (it reads only the chips it is given); None when no chip is left."""
+    unread = config.unread(sys_root)
+    if not unread:
+        return ["sensors"]
+    chips = []
+    for h in sorted((Path(sys_root) / "class/hwmon").glob("hwmon*")):
+        try:
+            name = (h / "name").read_text().strip()
+        except OSError:
+            continue
+        address = gpuid.device_address(h / "device") if (h / "device").exists() else None
+        if address in unread or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            continue
+        if name == "amdgpu" and address:                        # one chip per card: the exact one, as lm-sensors writes it (0000:0b:00.0 -> amdgpu-pci-0b00)
+            domain, bus, rest = address.split(":")
+            slot, function = rest.split(".")
+            chips.append(f"amdgpu-pci-{(int(domain, 16) << 16) + (int(bus, 16) << 8) + (int(slot, 16) << 3) + int(function):04x}")
+        else:
+            chips.append(f"{name}-*")
+    return ["sensors", *dict.fromkeys(chips)] if chips else None
+
+
 def backends_in_use(config: NodeConfig, executor: Executor, sys_root: Path | str = "/sys", host_root: Path | str = "/") -> list[tuple[GpuBackend, list[str]]]:
-    """Each backend that has at least one configured card, with its cards in order. A card marked `installed: false` is left out: there is nothing to read or check."""
+    """Each backend that has at least one configured card, with its cards in order. A card marked `installed: false` is left out: there is nothing to read or check;
+    so is one named in `gpu_no_read`, which must not be read."""
     groups: dict[str, list[str]] = {}
-    for card in sorted(set(config.gpus) - config.absent_cards(), key=int):
+    for card in sorted(set(config.gpus) - config.absent_cards() - unread_cards(config, sys_root), key=int):
         groups.setdefault(config.spec_for(card).backend, []).append(card)
     return [(backend_for(name, config, executor, sys_root, host_root), cards) for name, cards in groups.items()]

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import yaml
 
+from . import gpuid
 from .gpuhealth import GpuHealthSettings, parse_settings as parse_gpu_health
 from .heat import HeatSettings, parse_settings as parse_gpu_heat
 
@@ -131,7 +132,7 @@ class Mode(str, Enum):
 _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 
 _KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "trend_file", "archive_dir", "benchmarks_max_rows", "token_sha256",
-         "container_prefix", "gpus", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
+         "container_prefix", "gpus", "gpu_no_read", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
          "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "gpu_heat", "alert_memory_hours", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
 _IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}")      # the same rule as a preset's image
@@ -340,6 +341,7 @@ class NodeConfig:
     token_sha256: str | None = None
     container_prefix: str = "ainode-"           # containers are named <prefix><preset id>
     gpus: dict[str, tuple[str, ...]] = field(default_factory=dict)   # card key -> device files to give a container (empty for nvidia)
+    gpu_no_read: tuple[str, ...] = ()            # cards (unique_id or PCI address) whose sensors, clocks and PCI registers the node never reads
     gpu_specs: dict[str, GpuSpec] = field(default_factory=dict)       # card key -> backend and how to hand it over (a card missing here is rocm)
     bind_interface: str | None = None            # set when `bind` was the name of an interface: the address above is what it had when the node started
     engine_paths: dict[str, str] = field(default_factory=dict)    # image name -> where the engine binary is INSIDE that image (default: the node's own images)
@@ -420,6 +422,10 @@ class NodeConfig:
     fans_state_file: Path | None = Path("/run/ainode-fans/state.json")   # the file the fan daemon (fans/ainode-fans) writes and the node reads; empty = do not read it
     fans_state_max_age_s: int = 60               # a daemon state older than this means the daemon has stopped (node_status warns)
     base_dir: Path = Path(".")                   # the folder of config.yaml (where service.log lives on Windows)
+
+    def unread(self, sys_root) -> frozenset[str]:
+        """The PCI addresses of the cards the node must never read (`gpu_no_read`)."""
+        return gpuid.unread_addresses(sys_root, self.gpu_no_read)
 
     def absent_cards(self) -> frozenset[str]:
         """The configured cards that are not in the machine now (`installed: false`)."""
@@ -683,6 +689,9 @@ def load_config(path: str | Path) -> NodeConfig:
         raise ConfigError("pcie_file must be a file name (default pcie_errors.jsonl), or empty to keep the samples in memory only")
     try:
         gpu_health = parse_gpu_health(raw.get("gpu_health"))
+        gpu_no_read = raw.get("gpu_no_read") or []
+        if not isinstance(gpu_no_read, list) or len(gpu_no_read) > 16 or any(not isinstance(g, str) or not (gpuid.normalise(g) or re.fullmatch(r"[0-9a-fA-F]{8,32}", g)) for g in gpu_no_read):
+            raise ValueError("gpu_no_read must be a list of cards in quotes, each by its unique_id (\"c30a40e1732c7312\") or PCI address (\"0000:46:00.0\")")
         gpu_heat = parse_gpu_heat(raw.get("gpu_heat"), map(str, gpus))
     except ValueError as e:
         raise ConfigError(str(e)) from None
@@ -951,6 +960,7 @@ def load_config(path: str | Path) -> NodeConfig:
         pcie_file=(base / pcie_name).resolve() if pcie_name else None,
         gpu_health=gpu_health,
         gpu_heat=gpu_heat,
+        gpu_no_read=tuple(gpu_no_read),
         alert_memory_hours=alert_hours,
         fans_state_file=Path(fans_name) if fans_name else None,
         fans_state_max_age_s=fans_age,

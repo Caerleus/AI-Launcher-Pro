@@ -35,7 +35,7 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 | `profiles.py` | Profiles: named sets of steps (a preset on a GPU, or a model file with an engine and its own settings), validated at startup |
 | `identity.py` | Interfaces with MAC, IPv4, broadcast and the best-effort wake-on-LAN state (sysfs; `ip -j`, or an ioctl fallback) |
 | `wol.py` | The Wake-on-LAN magic packet and its UDP sender (no shell) |
-| `gpuid.py` | Which card is which: PCI address by render node, the card's own serial (`unique_id`), the slot link. Every other module asks here; `cardN` and tool indexes are never an identity |
+| `gpuid.py` | Which card is which: PCI address by render node, the card's own serial (`unique_id`), the slot link. Every other module asks here; `cardN` and tool indexes are never an identity; and which cards must never be read (`gpu_no_read`: `tests/test_gpu_no_read.py` watches every file opened and command run) |
 | `importer.py` | One-time import of presets from the existing `flux_model.sh` |
 | `server.py` | One ASGI app on one port: MCP, REST, `/health`, `/ui`; Host and token guard |
 | `cli.py` | `ainode serve`, `ainode doctor`, `ainode token` |

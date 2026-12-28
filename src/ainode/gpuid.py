@@ -63,6 +63,33 @@ def unique_id(sys: Path, address: str) -> str | None:
     return text if text and re.fullmatch(r"[0-9a-fA-F]{8,32}", text) and int(text, 16) else None
 
 
+_UNREAD: dict[tuple[str, tuple[str, ...]], frozenset[str]] = {}
+
+
+def unread_addresses(sys: Path, wanted: tuple[str, ...]) -> frozenset[str]:
+    """The PCI addresses of the cards named in `gpu_no_read` (a `unique_id`, the same in every slot, or a PCI address). Looking for a `unique_id` reads that one file of each display
+    device (a number the driver keeps in memory): once every card is found the answer is kept, and nothing of them is read again."""
+    if not wanted:
+        return frozenset()
+    key = (str(sys), tuple(wanted))
+    if key in _UNREAD:
+        return _UNREAD[key]
+    ids = {w.lower() for w in wanted if normalise(w) is None}
+    found = {normalise(w) for w in wanted} - {None}
+    named = set()
+    try:
+        folders = sorted((Path(sys) / "bus/pci/devices").iterdir()) if ids else []
+    except OSError:
+        folders = []
+    for d in folders:
+        if (_read(d / "class") or "").startswith("0x03") and (uid := unique_id(sys, d.name)) and uid.lower() in ids:
+            found.add(d.name)
+            named.add(uid.lower())
+    if named == ids:
+        _UNREAD[key] = frozenset(found)
+    return frozenset(found)
+
+
 def slot_link(base: Path) -> tuple[Path, Path | None]:
     """(the device whose link is the one in the slot, the port it is plugged into or None). Some cards carry a PCIe switch of their own: the GPU's link is then the one inside the card,
     always at full speed, and the slot link is that of the card's outermost bridge (same vendor as the GPU)."""

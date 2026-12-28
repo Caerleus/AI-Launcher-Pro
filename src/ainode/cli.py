@@ -326,6 +326,10 @@ def run_doctor(config_path: str, executor: Executor | None = None, check_port: b
         checks.append(Check("tls", "ok", "HTTPS is on"))
     r = executor.run(["docker", "version", "--format", "{{.Server.Version}}"])
     checks.append(Check("docker", "ok" if r.ok else "warn", f"server {r.stdout.strip()}" if r.ok else (r.stderr.strip() or "not available")))
+    if cfg.gpu_no_read:
+        unread = cfg.unread(sys_root)
+        checks.append(Check("gpu_no_read", "ok" if len(unread) == len(cfg.gpu_no_read) else "warn",
+                            f"never read by the node: {', '.join(sorted(unread)) or 'none found'} (of {', '.join(cfg.gpu_no_read)}). The fan daemon has its own config and still reads its sensors"))
     for backend, cards in gpubackends.backends_in_use(cfg, executor, sys_root, host_root):          # a missing tool or file is a warning, never a failure
         checks += [Check(name, status, detail) for name, status, detail in backend.doctor(cards)]
     checks += _sudo_checks(cfg, executor, prove_sudo)
@@ -475,10 +479,10 @@ def _gpu_health_command(a) -> int:
     from . import gpuhealth
     try:
         cfg = load_config(a.config)
-        settings, base_dir = cfg.gpu_health, cfg.base_dir
+        settings, base_dir, no_read = cfg.gpu_health, cfg.base_dir, cfg.gpu_no_read
     except ConfigError:
-        settings, base_dir = gpuhealth.GpuHealthSettings(), None      # no (valid) config yet: the defaults still answer
-    health = gpuhealth.GpuHealth(Path("/sys"), settings, base_dir=base_dir)
+        settings, base_dir, no_read = gpuhealth.GpuHealthSettings(), None, ()      # no (valid) config yet: the defaults still answer
+    health = gpuhealth.GpuHealth(Path("/sys"), settings, base_dir=base_dir, no_read=no_read)
     tested = health.load_saved()                                      # the load test is the running node's: this process only reads what it found
     r = health.report()
     if a.json:

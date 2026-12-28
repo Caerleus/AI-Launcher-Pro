@@ -180,7 +180,7 @@ def test_the_cli_prints_the_finding_and_exits_with_the_level(tmp_path, capsys, m
     from ainode import cli
     make_gpu(tmp_path, sclk=808, mclk=350)
     real = gpuhealth.GpuHealth
-    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None: real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
+    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None, no_read=(): real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
     assert cli.main(["gpu-health", "--config", str(tmp_path / "missing.yaml")]) == 2
     out = capsys.readouterr().out
     assert "0000:43:00.0" in out and "CRIT" in out and "power the machine off completely" in out
@@ -468,7 +468,7 @@ def test_the_cli_shows_what_the_running_node_found(tmp_path, capsys, monkeypatch
     h.run_load_test("0000:43:00.0", job(h, tmp_path, 808, 350, bench()))
     h.end_pass({"1": "matches no GPU"}, {"0000:46:00.0": "a model was using this card"})
     real = gpuhealth.GpuHealth
-    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None: real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
+    monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None, no_read=(): real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
     assert cli.main(["gpu-health", "--config", str(config)]) == 2
     out = capsys.readouterr().out
     assert "under the load test" in out and "gpus[1]  WARN: matches no GPU" in out and "0000:46:00.0: not tested, a model was using this card" in out

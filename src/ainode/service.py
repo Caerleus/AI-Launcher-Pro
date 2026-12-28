@@ -116,11 +116,11 @@ class NodeService:
         self._sys = Path(sys_root or "/sys")
         self.caps = engines_mod.CapsStore(config.engine_caps_file)      # what the node found inside each image (version, backend, GPU families)
         self._scan_failed: dict[tuple[str, str], tuple[float, str]] = {}   # (image, image id) -> when a look inside it last failed, and why
-        self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file)
+        self.pcie = pciemon.AerTracker(Path(sys_root or "/sys"), warn_per_hour=config.pcie_warn_per_hour, path=config.pcie_file, no_read=config.gpu_no_read)
         self.heat = heat.HeatWatch(config.gpu_heat)
         self.alarms = heat.AlertMemory(config.alert_memory_hours * 3600, config.gpu_heat.window_s, self._audit_alarm)
         self.fans = fansmon.FansReader(config.fans_state_file, config.fans_state_max_age_s)
-        self.gpu_health = gpuhealth.GpuHealth(self._sys, config.gpu_health, sleep=sleep or time.sleep, base_dir=config.base_dir)       # reads the cards once now, at start-up
+        self.gpu_health = gpuhealth.GpuHealth(self._sys, config.gpu_health, sleep=sleep or time.sleep, base_dir=config.base_dir, no_read=config.gpu_no_read)       # reads the cards once now, at start-up
         self._last_counters: dict[str, dict] = {}
         self.prefs = netcheck.Prefs(config.prefs_file, {"network_lan": config.network_check_lan, "network_internet": config.network_check_internet})
         self.network = netcheck.NetworkMonitor(config.network_check_interval_seconds, self.prefs, self._check_lan,
@@ -253,7 +253,8 @@ class NodeService:
                       for c in self.launcher.containers()] if docker.ok else []
         gpus, vram, _ = self._gpu_readings()
         volumes = self._volumes() or []
-        sensors = self.executor.run(["sensors"]) if not self._win else None            # lm-sensors does not exist on Windows (thermal zones are in `cpu`)
+        chips = None if self._win else gpubackends.sensors_command(self.config, self._sys)
+        sensors = self.executor.run(chips) if chips else None            # lm-sensors does not exist on Windows (thermal zones are in `cpu`)
         cpu = self._win.cpu_status() if self._win else self.cpu_monitor.read()
         warnings = [*cpu["warnings"], *self.network.warnings(), *self._model_warnings(), *self.pcie.warnings(), *self.gpu_health.warnings(), *self.fans.warnings(), *self.alarms.warnings(lambda key: key.startswith("gpu")), *self.audit.warnings(),
                     *diskmon.warnings_for(volumes, self.config.disk_warn_pct, self.config.disk_crit_pct)]
@@ -287,6 +288,8 @@ class NodeService:
         sys_root = self._inventory_roots.get("sys", "/sys")
         rows, vram = {}, None
         if not self.config.gpus:                                       # nothing configured: still show what rocm-smi sees, like before
+            if self.config.unread(sys_root):                           # rocm-smi would read the card that must not be read
+                return [], None, None
             r = self.executor.run(gpubackends.ROCM_QUERY)
             return [], (hardware.parse_vram(r.stdout + "\n" + r.stderr) if r.ok else None), r
         result = None
@@ -295,6 +298,8 @@ class NodeService:
                 rows[card] = {"card": card, "backend": backend.name, **reading}
             if backend.name == "rocm":
                 vram, result = backend.last_vram, backend.last_result
+        for card in gpubackends.unread_cards(self.config, sys_root):
+            rows[card] = {"card": card, "backend": self.config.spec_for(card).backend, **gpubackends.NOT_READ}
         for card in self.config.absent_cards():
             rows[card] = {"card": card, "backend": self.config.spec_for(card).backend, **gpubackends.NOT_INSTALLED}
         return [rows[c] for c in sorted(rows, key=int)], vram, result
@@ -332,7 +337,7 @@ class NodeService:
         bars = {}
         for g in gpudetect.detect(Path(self._inventory_roots.get("sys", "/sys")), Path(self._inventory_roots.get("dev", "/dev"))):
             if g.get("pci_address") and re.fullmatch(r"[0-9a-fA-F:.]+", g["pci_address"]):
-                text = run(["lspci", "-vv", "-s", g["pci_address"]])
+                text = None if g["pci_address"] in self.config.unread(self._sys) else run(["lspci", "-vv", "-s", g["pci_address"]])       # -vv reads the registers of the card
                 bars[g["render_node"]] = {"card": next((k for k, files in self.config.gpus.items() if g["render_node"] in files), None), "pci_address": g["pci_address"], **(boot_mod.parse_bars(text) if text else {"largest_prefetchable_gb": None, "large_bar": None, "above_4g": None})}
         report = {"failed_units": None if failed is None else boot_mod.parse_failed(failed),
                   "boot": None if analyze is None else boot_mod.parse_analyze(analyze),
@@ -390,7 +395,7 @@ class NodeService:
             return {}
         sys = Path(self._inventory_roots.get("sys", "/sys"))
         address = gpuid.address_of(sys, self.config.gpus[card])
-        for h in sorted((sys / "bus/pci/devices" / address / "hwmon").glob("hwmon*")) if address else []:
+        for h in sorted((sys / "bus/pci/devices" / address / "hwmon").glob("hwmon*")) if address and address not in self.config.unread(sys) else []:
             try:
                 return {"fan_pct": round(int((h / "pwm1").read_text()) * 100 / 255, 1), "fan_auto": (h / "pwm1_enable").read_text().strip() == "2"}
             except (OSError, ValueError):
@@ -434,7 +439,7 @@ class NodeService:
         lt = self.config.gpu_health.load_test
         if lt is None or self._win:
             return {}
-        addresses = {card: gpuid.address_of(self._sys, self.config.gpus[card]) for card in sorted(set(self.config.gpus) - self.config.absent_cards(), key=int) if self.config.spec_for(card).backend != "cpu"}
+        addresses = {card: gpuid.address_of(self._sys, self.config.gpus[card]) for card in sorted(set(self.config.gpus) - self.config.absent_cards() - gpubackends.unread_cards(self.config, self._sys), key=int) if self.config.spec_for(card).backend != "cpu"}
         results: dict[str, dict] = {}
         untested: dict[str, str] = {}                         # config key -> why: a card nobody could test must not pass for a healthy one
         skipped: dict[str, str] = {}                          # PCI address -> why it was left alone this time

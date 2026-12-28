@@ -95,6 +95,8 @@ health_interval_seconds: 2
 # trend_file: trend.jsonl
 # Heat: a card at hot_c or more in hot_readings of the readings of the last window_s seconds is critical. fan_low_*: a card at that temperature while its own fan stays below that duty
 # for that long (a driver's automatic mode that lets it cook); it needs own_fan, the numbers in gpus: that have a fan of their own (a passive card reports a fan that is not there).
+# gpu_no_read: ["c30a40e1732c7312"]   # cards the node must never read, by unique_id (the same in every slot) or PCI address: no rocm-smi, no lspci -vv, no sensors, no clocks,
+#                             # no load test on them. Models can still be loaded. The other cards are then read from /sys. The fan daemon has its own config and is not covered.
 # gpu_heat:
 #   hot_c: 90
 #   hot_readings: 3

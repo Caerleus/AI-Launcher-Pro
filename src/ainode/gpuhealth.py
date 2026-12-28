@@ -197,14 +197,15 @@ def _gt_or_none(text: str | None) -> float | None:
         return None
 
 
-def read_cards(sys: Path) -> list[dict]:
+def read_cards(sys: Path, unread: frozenset[str] = frozenset()) -> list[dict]:
+    """Every display device, except the ones in `unread` (gpu_no_read)."""
     out = []
     try:
         folders = sorted((sys / "bus" / "pci" / "devices").iterdir())
     except OSError:
         return out
     for d in folders:
-        if pciemon.kind_of(_read(d / "class")) == "gpu":
+        if d.name not in unread and pciemon.kind_of(_read(d / "class")) == "gpu":
             out.append(read_card(d))
     return out
 
@@ -213,7 +214,8 @@ def read_cards(sys: Path) -> list[dict]:
 class GpuHealth:
     """Keeps the last `history` readings of every card (from node_status and node_gpu_health calls) and judges them against the settings."""
 
-    def __init__(self, sys: Path, settings: GpuHealthSettings, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep, base_dir: Path | None = None):
+    def __init__(self, sys: Path, settings: GpuHealthSettings, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep, base_dir: Path | None = None, no_read: tuple[str, ...] = ()):
+        self.no_read = tuple(no_read)                    # gpu_no_read: cards that are never read
         self.sys, self.settings, self._clock, self._sleep = Path(sys), settings, clock, sleep
         lt = settings.load_test
         self.baseline = Baseline(Path(base_dir) / lt.baseline_file if base_dir and lt else None)
@@ -225,12 +227,12 @@ class GpuHealth:
         self._hist: dict[str, deque] = {}
         self._lock = threading.Lock()
         self.started = clock()
-        self._aer0 = {a: pciemon.totals(e) for a, e in pciemon.read_devices(self.sys).items()}     # what the counters said when the node started
+        self._aer0 = {a: pciemon.totals(e) for a, e in pciemon.read_devices(self.sys, gpuid.unread_addresses(self.sys, self.no_read)).items()}     # what the counters said when the node started
         self.sample()                                                                              # the reading at start-up: the first thing the node knows about its cards
 
     # readings
     def sample(self) -> list[dict]:
-        cards = read_cards(self.sys) if self.settings.enabled else []
+        cards = read_cards(self.sys, gpuid.unread_addresses(self.sys, self.no_read)) if self.settings.enabled else []
         now = self._clock()
         with self._lock:
             for c in cards:
@@ -325,7 +327,7 @@ class GpuHealth:
         return [{"address": "", "card": f"gpus[{key}]", "level": "warn", "check": "load_test_not_run", "message": why} for key, why in self.untested.items()]
 
     def _aer_since_start(self, address: str) -> dict[str, int] | None:
-        entry = pciemon.read_devices(self.sys).get(address)
+        entry = pciemon.read_devices(self.sys, gpuid.unread_addresses(self.sys, self.no_read)).get(address)
         if entry is None:
             return None
         now, before = pciemon.totals(entry), self._aer0.get(address, {})
