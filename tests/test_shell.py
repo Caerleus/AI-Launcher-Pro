@@ -242,6 +242,20 @@ def test_an_ai_cannot_turn_shell_access_on_over_mcp_or_rest(tmp_path, client_for
     assert svc.config.shell_state() == "off"
 
 
+@pytest.mark.parametrize("extra", [{}, {"lan_trust": ["127.0.0.0/8"]}])
+def test_the_header_of_the_page_does_not_make_a_rest_call_the_page(tmp_path, client_for, monkeypatch, extra):
+    # anyone can write a header: only /ui/act, which looks at the registered browser, speaks for the page
+    from ainode import service
+    monkeypatch.setattr(service.update_mod, "apply", lambda *a, **k: pytest.fail("the update must not start"))
+    svc, c = client_for(executor=FakeExecutor(), token=TOKEN, mode="operational", **extra)
+    for action, args in (("shell_on", {"word": "ACCETTO"}), ("update_apply", {})):
+        assert c.post(f"/api/{action}", json=args, headers={**AUTH, "X-AINode-UI": "1"}).status_code == 403
+        assert c.post("/ui/register", json={"name": "laptop"}, headers=AUTH).status_code == 200       # not even from a registered browser: that door is /ui/act
+        assert c.post(f"/api/{action}", json=args, headers={**AUTH, "X-AINode-UI": "1"}).status_code == 403
+    assert svc.config.shell_state() == "off"
+    assert [r["source"] for r in svc.audit.tail(20) if r["action"] == "shell_on"] == ["rest", "rest"]
+
+
 def test_the_page_needs_the_exact_word(tmp_path, client_for):
     svc, _ = client_for(executor=FakeExecutor(), token=TOKEN, mode="operational")
     with pytest.raises(BadArguments, match="ACCETTO"):

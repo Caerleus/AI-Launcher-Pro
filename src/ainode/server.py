@@ -140,7 +140,8 @@ def _register_rest_routes(mcp: FastMCP, service: NodeService) -> None:
                         return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
                     args.update(body)
             client = request.client.host if request.client else None
-            page = "ainode_device" in request.scope or request.headers.get("x-ainode-ui") == "1"      # the page refreshes every few seconds: its reads are not logged one by one
+            # The page refreshes every few seconds: its reads are not logged one by one. Only for reads: a header proves nothing, so an action asked here never counts as the page's (that is /ui/act)
+            page = read_only and ("ainode_device" in request.scope or request.headers.get("x-ainode-ui") == "1")
             try:
                 result = await anyio.to_thread.run_sync(functools.partial(service.dispatch, name, args, "ui" if page else "rest", client, page))
             except ActionError as e:
