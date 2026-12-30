@@ -30,11 +30,12 @@ from . import benchmark as benchmark_mod, boot as boot_mod, engines as engines_m
 from .config import ConfigError, NodeConfig, engine_path_ok
 from .executor import Executor
 from .jobs import JobFailed, JobManager, UnknownJob
-from .launcher import ENGINE_BINARY, BadRequest, Busy, ImageUnavailable, Launcher, LaunchError, ProfileLoadFailed, cards_for, http_get, http_health, http_post_json
+from .launcher import ENGINE_BINARY, BadRequest, Busy, ImageUnavailable, Launcher, LaunchError, ProfileLoadFailed, http_get, http_health, http_post_json
 from .permissions import Level, is_allowed
 from .presets import Preset, adhoc_id
 from .profiles import Profile, ProfileError, check_profile, set_aside, write_profile
 from .recipes import RecipeEngine, RecipeError, RecipeFailed
+from .shared import SharedDict
 from .wol import WOL_PORT, send_magic_packet
 
 
@@ -91,12 +92,12 @@ class NodeService:
     def __init__(self, config: NodeConfig, presets: dict[str, Preset], executor: Executor, audit: AuditLog,
                  proc_root=None, sys_root=None, health_probe=http_health, sleep=None, profiles: dict[str, Profile] | None = None,
                  wol_sender=send_magic_packet, dev_root=None, host_root=None, windows_host=None, http_reader=http_get, http_poster=http_post_json):
-        self.config, self.presets, self.executor, self.audit = config, presets, executor, audit
-        self.profiles = profiles or {}
+        self.config, self.presets, self.executor, self.audit = config, SharedDict(presets), executor, audit
+        self.profiles = SharedDict(profiles or {})
         # On Windows there is no /proc or /sys: the readers ask PowerShell instead (tests pass a WindowsHost to exercise this on Linux)
         self._win = windows_host if windows_host is not None else (winsys.WindowsHost(executor) if os.name == "nt" else None)
         self._wol_sender = wol_sender
-        self.launcher = Launcher(config, presets, executor, health_probe, sleep, proc_root=proc_root or "/proc")
+        self.launcher = Launcher(config, self.presets, executor, health_probe, sleep, proc_root=proc_root or "/proc")
         self.jobs = JobManager()
         self._run_later = lambda delay, fn: threading.Timer(delay, fn).start()       # tests replace it
         self._power_lock, self._power_pending = threading.Lock(), None               # power: systemd keeps the pending shutdown here, so node_shutdown_cancel can stop it
@@ -110,7 +111,7 @@ class NodeService:
         interval = max(config.history_interval_seconds, 1)
         self.hashes = models_mod.HashCache(config.hashes_file)          # SHA-256 of finished model files (model_checksum fills it, the node's own door reads it)
         self.history = history_mod.History(interval, max(1, config.history_hours * 3600 // interval), path=config.history_file,
-                                           trend=trend_mod.Trend(config.trend_file, self._card_serials) if config.trend_file else None)
+                                           trend=trend_mod.Trend(config.trend_file, self._card_serials, doubt_hours=config.clock_doubt_hours) if config.trend_file else None, doubt_hours=config.clock_doubt_hours)
         self._sampling_cpu = cpumon.CpuMonitor(proc_root or "/proc", sys_root or "/sys")     # its own counters: the sampler must not use up node_status's throttle deltas
         self.headers = modelsearch.HeaderCache(config.model_headers_file)      # what each .gguf header says, read once per file
         self._sys = Path(sys_root or "/sys")
@@ -127,7 +128,7 @@ class NodeService:
                                                lambda: netcheck.check_internet(self.config.internet_check_host))
         self._latest_speed: dict[str, dict] = {}
         self._speed_baseline = fallback.SpeedBaseline()
-        self._gpu_use: dict[str, dict | None] = {}                       # container name -> what its start-up log said about the GPU
+        self._gpu_use: dict[str, dict | None] = SharedDict()                       # container name -> what its start-up log said about the GPU
         self._local = threading.local()              # work to do right after the audit line of the current call is written
         self._inventory_roots = {k: v for k, v in (("proc", proc_root), ("sys", sys_root), ("dev", dev_root)) if v is not None}
 
@@ -591,7 +592,7 @@ class NodeService:
         except Exception:
             return out
         for name in [n for n in self._gpu_use if n not in running]:              # a container that is gone: forget it and its usual speed
-            del self._gpu_use[name]
+            self._gpu_use.pop(name, None)
             self._speed_baseline.forget(name.removeprefix(self.config.container_prefix))
         for name, c in running.items():
             on_gpu = bool(c.gpus) and c.gpus != ("cpu",)
@@ -1177,7 +1178,10 @@ class NodeService:
             loaded = bool(p.steps)
             for step in p.steps:
                 c = running.get(self.launcher.name_of(step.preset_id))
-                cards = set(cards_for(step.gpu, list(self.config.gpus)))
+                try:
+                    cards = set(self.launcher._cards(step.gpu))
+                except BadRequest:                              # a card of this step was taken out
+                    cards = None
                 if c is None or set(c.gpus) != cards:
                     loaded = False
             out.append({"id": p.id, "description": p.description, "loaded": loaded, **({"problems": problems} if problems else {}),
@@ -1324,7 +1328,8 @@ class NodeService:
             raise ActionFailed("the hardware is not read on Windows yet")
         if self.config.config_file is None:
             raise ActionFailed("this node does not know its config file, so it cannot write the hardware into it")
-        found = gpudetect.detect(Path(self._inventory_roots.get("sys", "/sys")), Path(self._inventory_roots.get("dev", "/dev")))
+        sys = Path(self._inventory_roots.get("sys", "/sys"))
+        found = gpudetect.with_serials(gpudetect.detect(sys, Path(self._inventory_roots.get("dev", "/dev"))), sys)
         try:
             result = hwconfig.write(self.config.config_file, found)
         except ConfigError as e:
@@ -1702,6 +1707,8 @@ class NodeService:
         """`power: systemd`: the same one minute, counted by this process, with no sudo. `systemctl poweroff` runs only if no cancel came first."""
         pending = {"cancelled": False, "started": False}
         with self._power_lock:
+            if self._power_pending is not None:                  # asked twice: only the last one counts, so that one cancel is enough
+                self._power_pending["cancelled"] = True
             self._power_pending = pending
 
         def go():

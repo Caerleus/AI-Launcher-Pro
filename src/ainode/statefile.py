@@ -110,6 +110,15 @@ def ends_with_newline(path: Path | str) -> bool:
         return True
 
 
+def append_line(path: Path | str, text: str) -> None:
+    """Add one line (without its newline) to a log. After a line cut short by a power loss it starts on a line of its own, so only the cut one is lost. Raises OSError."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = "" if ends_with_newline(path) else "\n"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(f"{start}{text}\n")
+
+
 def last_lines(path: Path | str, n: int) -> list[str]:
     """The last `n` lines, oldest first, reading only the end of the file; [] when there is no file."""
     try:
@@ -122,4 +131,5 @@ def last_lines(path: Path | str, n: int) -> list[str]:
                 data = f.read(step) + data
     except FileNotFoundError:
         return []
-    return data.decode("utf-8", "replace").splitlines()[-n:] if n > 0 else []
+    lines = data.decode("utf-8", "replace").split("\n")                       # not splitlines(): it also cuts at U+2028 and others, which JSON leaves inside a line
+    return (lines if lines[-1] else lines[:-1])[-n:] if n > 0 else []

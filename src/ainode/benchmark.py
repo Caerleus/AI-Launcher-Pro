@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .statefile import archive, archived
+from .statefile import append_line, archive, archived
 
 FILLER = "The quick brown fox jumps over the lazy dog near the quiet river bank. "
 MAX_PROMPT_TOKENS, MAX_GENERATE_TOKENS, MAX_REPEATS = 32768, 1024, 5
@@ -129,14 +129,12 @@ class Results:
     def add(self, record: dict) -> dict:
         record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self._clock())), **record}
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.max_rows and self.archive_dir is not None and len(self._rows(self.path)) >= self.max_rows:
                 try:
                     archive(self.path, self.archive_dir)
                 except OSError:
                     pass                                     # it stays one longer file
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            append_line(self.path, json.dumps(record, separators=(",", ":")))
         return record
 
     def read(self) -> list[dict]:

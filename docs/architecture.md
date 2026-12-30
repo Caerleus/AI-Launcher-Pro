@@ -30,6 +30,8 @@ keep in sync, so a button and an MCP tool cannot end up with different barriers.
 | `service.py` | The action layer (`dispatch`) |
 | `launcher.py` | Plans and runs model loads/stops from presets (image check, GPU freeing, `docker run`, health wait) |
 | `jobs.py` | Long operations as jobs: start returns an id, `job_result` waits a little |
+| `shared.py` | The dict for what several threads read while a load changes it (presets, profiles) |
+| `clockdoubt.py` | A log with entries later than now: is the clock behind, or were they written with the clock ahead (`clock_doubt_hours`)? |
 | `hardware.py` | Parsers for `rocm-smi` and `sensors` output |
 | `tokens.py` | Writes the token (0600 file) and its hash into the config as text; checks that they match |
 | `profiles.py` | Profiles: named sets of steps (a preset on a GPU, or a model file with an engine and its own settings), validated at startup |

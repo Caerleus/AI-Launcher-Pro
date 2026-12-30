@@ -74,7 +74,7 @@ class JobManager:
         job = Job(name)
         with self._lock:
             self._jobs[job.id] = job
-            for old in list(self._jobs)[:-self._keep]:
+            for old in [j for j in list(self._jobs)[:-self._keep] if self._jobs[j].done.is_set()]:      # a job still running is never forgotten
                 del self._jobs[old]
 
         def run():

@@ -371,7 +371,7 @@ function showGpus(status, boot) {
 function notConfiguredCard(g) {
   const c = el("div", "card"), head = el("div", "row");
   head.append(el("strong", "", (g.vendor || "GPU") + " · " + (g.pci_address || g.render_node)), el("span", "meta", "not in config.yaml"));
-  c.append(head, el("div", g.usable === false ? "none" : "note", g.usable === false ? "Not usable: " + g.reason : "The machine has this card, but config.yaml does not use it. To use it, add it under gpus (ainode gpus prints the block)."));
+  c.append(head, el("div", g.usable === false ? "none" : "note", g.usable === false ? "Not usable: " + g.reason : "The machine has this card, but config.yaml does not use it. To use it, press Update hardware and restart the node."));
   return c;
 }
 
@@ -672,6 +672,13 @@ async function ctlRun(label, question, action, args, target) {
   } catch (e) { ctlNote(label + " failed: " + e.message, true, target); }
   finally { CTL.working = false; refresh(); }
 }
+function ctlStops(key, title, running) {                                         // one Stop for each model here: the CPU can hold several, and each button stops the one it names
+  return running.map(c => {
+    const stop = el("button", "", running.length > 1 ? "Stop " + c.preset : "Stop"); stop.disabled = CTL.working;
+    stop.addEventListener("click", () => ctlRun("Stop " + c.preset, "Stop " + c.preset + " on " + title + "?", "preset_stop", { preset: c.preset }, "slot:" + key));
+    return stop;
+  });
+}
 function ctlSlot(key, title, sub, running, allowed, may) {
   const slot = el("div", "slot");
   const head = el("div", "head"); head.append(el("strong", "", title));
@@ -682,9 +689,8 @@ function ctlSlot(key, title, sub, running, allowed, may) {
   if (!allowed.length) {
     slot.append(el("div", "none", "No preset is set up for this card (\"Load any model\" below can use it)."));
     if (may && running.length) {                                              // what runs here still needs its Stop, preset file or not
-      const acts = el("div", "acts"), stop = el("button", "", "Stop"); stop.disabled = CTL.working;
-      stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }, "slot:" + key));
-      acts.append(stop); slot.append(acts, slotNote("slot:" + key));
+      const acts = el("div", "acts");
+      acts.append(...ctlStops(key, title, running)); slot.append(acts, slotNote("slot:" + key));
     }
     return slot;
   }
@@ -694,12 +700,11 @@ function ctlSlot(key, title, sub, running, allowed, may) {
   sel.addEventListener("change", () => { CTL.choice[key] = sel.value; });
   acts.append(sel);
   if (may) {
-    const load = el("button", "primary", "Load"), stop = el("button", "", "Stop");
-    load.disabled = stop.disabled = CTL.working; stop.hidden = !running.length;
+    const load = el("button", "primary", "Load");
+    load.disabled = CTL.working;
     load.addEventListener("click", () => ctlRun("Load " + sel.value + " on " + title,
       "Load " + sel.value + " on " + title + "?" + (running.length ? " This stops " + running.map(c => c.preset).join(", ") + " first." : "") + " A model can take a minute or more to answer.", "preset_load_start", { preset: sel.value, gpu: key }, "slot:" + key));
-    stop.addEventListener("click", () => ctlRun("Stop " + running[0].preset, "Stop " + running.map(c => c.preset).join(", ") + " on " + title + "?", "preset_stop", { preset: running[0].preset }, "slot:" + key));
-    acts.append(load, stop);
+    acts.append(load, ...ctlStops(key, title, running));
   }
   if (here.length) { const log = el("button", "", "Log"); log.addEventListener("click", () => { $("logPreset").value = here[0].preset; showLog(); $("logCard").scrollIntoView({ block: "nearest" }); }); acts.append(log); }
   slot.append(acts, slotNote("slot:" + key));

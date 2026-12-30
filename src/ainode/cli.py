@@ -635,7 +635,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.command == "hardware":
         from . import hwconfig
         try:
-            result = hwconfig.write(a.config, gpudetect.detect(), dry_run=not a.write)      # a string: this function imports Path further down
+            result = hwconfig.write(a.config, gpudetect.with_serials(gpudetect.detect()), dry_run=not a.write)      # a string: this function imports Path further down
         except (ConfigError, OSError) as e:
             print(f"ainode hardware: {e}", file=sys.stderr)
             return 1

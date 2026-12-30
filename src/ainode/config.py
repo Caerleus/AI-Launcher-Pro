@@ -131,7 +131,7 @@ class Mode(str, Enum):
 # Home/office LAN ranges plus loopback (handy for development and tests).
 _ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 
-_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "trend_file", "archive_dir", "benchmarks_max_rows", "token_sha256",
+_KEYS = {"name", "bind", "port", "mode", "presets_dir", "audit_log", "audit_max_mb", "trend_file", "clock_doubt_hours", "archive_dir", "benchmarks_max_rows", "token_sha256",
          "container_prefix", "gpus", "gpu_no_read", "publish", "load_timeout_seconds", "health_interval_seconds", "profiles_dir",
          "network", "tls_cert", "tls_key", "allowed_hosts", "model_bind", "trusted_networks", "lan_trust", "peers", "nvidia_mode", "rocm_render_group", "recipes_enabled", "ui_control", "shell_access", "shell_risk_accepted", "shell_access_until", "recipe_images", "hf_repos", "hf_token_file", "model_share", "share_token_sha256", "share_peers", "hashes_file", "cpu_threads", "engine_paths", "suspend_enabled", "power", "devices_file", "engines_file", "disk_warn_pct", "disk_crit_pct", "model_metrics", "sensors_ignore", "fan_stop_ok_below_c", "history_interval_seconds", "network_check_interval_seconds", "network_check_lan", "network_check_internet", "internet_check_host", "lan_check_host", "prefs_file", "benchmarks_file", "history_file", "history_hours", "pcie_warn_per_hour", "pcie_file", "gpu_health", "gpu_heat", "alert_memory_hours", "fans_state_file", "fans_state_max_age_s", "engine_caps_file", "engine_scan_unlisted", "model_folders", "model_search_depth", "model_headers_file", "adhoc_port_start", "adhoc_context", "adhoc_cache_type", "adhoc_fit_min_context", "adhoc_fit_margin_mb", "engine_rescan_retry_seconds", "adhoc_cache_ram_mb", "adhoc_cache_ram_choices_mb", "ssh_sources", "update_repo", "update_branch", "update_check_seconds", "log_file", "watchdog_seconds", "watchdog_failures", "watchdog_exit"}
 HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")      # owner/name on the Hugging Face Hub
@@ -324,6 +324,7 @@ class GpuSpec:
     backend: str = "rocm"
     devices: tuple[str, ...] = ()
     index: int | None = None
+    unique_id: str | None = None                 # the card's own serial, written by Update hardware: the number of a card follows the card, not the slot
     installed: bool = True                       # false: the card was taken out. Its number stays reserved for the presets that name it, and nothing runs on it
 
 
@@ -336,6 +337,7 @@ class NodeConfig:
     presets_dir: Path
     audit_log: Path
     archive_dir: Path = Path("_archive")         # where the audit log and the speed tests go when their file is full; the node never deletes anything there
+    clock_doubt_hours: int = 6                   # readings dated later than now are believed this long (the clock may be behind), then left out
     audit_max_mb: int = 20                       # the audit log is moved to the archive when it passes this size; 0 = never
     benchmarks_max_rows: int = 500               # the speed tests are moved to the archive (and still read from there) when their file has this many; 0 = never
     token_sha256: str | None = None
@@ -569,12 +571,15 @@ def _parse_gpu(key: str, entry: object) -> GpuSpec:
         return GpuSpec("rocm", _device_files(key, entry))
     if not isinstance(entry, dict):
         raise ConfigError(f"gpus.{key} must be a list of device files, or a mapping with 'backend' and 'devices' (or 'index' for nvidia)")
-    unknown = sorted(set(entry) - {"backend", "devices", "index", "installed"})
+    unknown = sorted(set(entry) - {"backend", "devices", "index", "unique_id", "installed"})
     if unknown:
-        raise ConfigError(f"gpus.{key}: unknown key(s) {', '.join(map(str, unknown))} (allowed: backend, devices, index, installed)")
+        raise ConfigError(f"gpus.{key}: unknown key(s) {', '.join(map(str, unknown))} (allowed: backend, devices, index, unique_id, installed)")
     installed = entry.get("installed", True)
     if not isinstance(installed, bool):
         raise ConfigError(f"gpus.{key}.installed must be true or false (false: the card was taken out, its number stays reserved)")
+    serial = entry.get("unique_id")
+    if serial is not None and (not isinstance(serial, str) or not re.fullmatch(r"[0-9a-fA-F]{8,32}", serial)):
+        raise ConfigError(f"gpus.{key}.unique_id must be the card's serial in quotes (8 to 32 hexadecimal digits; Update hardware writes it)")
     backend = entry.get("backend")
     if backend not in BACKENDS:
         raise ConfigError(f"gpus.{key}.backend must be one of: {', '.join(BACKENDS)}")
@@ -584,11 +589,11 @@ def _parse_gpu(key: str, entry: object) -> GpuSpec:
             raise ConfigError(f"gpus.{key}: an nvidia card is chosen by 'index', not by 'devices' (no /dev/dri is handed over)")
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             raise ConfigError(f"gpus.{key}.index must be the card number shown by nvidia-smi (0, 1, ...)")
-        return GpuSpec("nvidia", (), index, installed)
+        return GpuSpec("nvidia", (), index, serial, installed)
     if "index" in entry:
         raise ConfigError(f"gpus.{key}: 'index' is only for backend nvidia; use 'devices' for {backend}")
     prefix = "/dev/" if backend == "rocm" else "/dev/dri/"
-    return GpuSpec(backend, _device_files(key, entry.get("devices"), prefix), installed=installed)
+    return GpuSpec(backend, _device_files(key, entry.get("devices"), prefix), unique_id=serial, installed=installed)
 
 
 def load_config(path: str | Path) -> NodeConfig:
@@ -633,7 +638,7 @@ def load_config(path: str | Path) -> NodeConfig:
             raise ConfigError(f"gpus: card key {key!r} must be a number")
         spec = _parse_gpu(key, entry)
         gpu_specs[key] = spec
-        parsed_gpus[key] = spec.devices
+        parsed_gpus[key] = spec.devices if spec.installed else ()          # the device files of a card that is gone may belong to another one now
     engine_paths = raw.get("engine_paths") or {}
     if (not isinstance(engine_paths, dict)
             or any(not isinstance(k, str) or not _IMAGE_NAME.fullmatch(k) or not engine_path_ok(v)
@@ -671,6 +676,9 @@ def load_config(path: str | Path) -> NodeConfig:
         trend_name = None
     elif not isinstance(trend_name, str):
         raise ConfigError("trend_file must be a file name (default trend.jsonl), or empty to keep no hourly summary")
+    doubt_hours = raw.get("clock_doubt_hours", 6)
+    if isinstance(doubt_hours, bool) or not isinstance(doubt_hours, int) or not 1 <= doubt_hours <= 168:
+        raise ConfigError("clock_doubt_hours must be a whole number of hours between 1 and 168 (default 6)")
     audit_max_mb, bench_rows = raw.get("audit_max_mb", 20), raw.get("benchmarks_max_rows", 500)
     if isinstance(audit_max_mb, bool) or not isinstance(audit_max_mb, int) or not 0 <= audit_max_mb <= 10_000:
         raise ConfigError("audit_max_mb must be a whole number of MB between 0 (never archived) and 10000 (default 20)")
@@ -907,6 +915,7 @@ def load_config(path: str | Path) -> NodeConfig:
         presets_dir=(base / raw.get("presets_dir", "presets")).resolve(),
         audit_log=(base / raw.get("audit_log", "audit.jsonl")).resolve(),
         audit_max_mb=audit_max_mb,
+        clock_doubt_hours=doubt_hours,
         archive_dir=(base / archive_dir).resolve(),
         benchmarks_max_rows=bench_rows,
         token_sha256=token,

@@ -146,6 +146,7 @@ class Launcher:
         self._health = health
         self._sleep = sleep or time.sleep
         self._lock = threading.Lock()          # one load/stop at a time
+        self._stops = 0                        # how many times everything was stopped: a load that sees it change gives up (stop_all does not wait for the lock)
         self._held_for: str | None = None      # what holds the lock when it is not a load or a stop (reserve)
         self.engines = EngineStore(config.engines_file)      # where each image keeps llama-server, as the node registered it
 
@@ -248,13 +249,26 @@ class Launcher:
         got = http_get(self._probe_host(), preset.port, preset.command.health_path)
         return got is not None and got[0] == 200
 
-    def _remove(self, name: str) -> None:
-        """Take a model away: `docker rm -f` for a container, the `stop` command for a command preset."""
+    def _remove(self, name: str) -> str | None:
+        """Take a model away: `docker rm -f` for a container, the `stop` command for a command preset. None when it is gone, else why it is still there."""
         preset = self._command_preset_of(name)
         if preset is None:
-            self.executor.run(["docker", "rm", "-f", name])
+            r = self.executor.run(["docker", "rm", "-f", name])
+            if r.ok or "no such container" in r.stderr.lower():
+                return None
         else:
-            self.executor.run(self._command_argv(preset.command, preset.command.stop), timeout=120)
+            r = self.executor.run(self._command_argv(preset.command, preset.command.stop), timeout=120)
+            if r.ok or not self._command_answers(preset):
+                return None
+        return r.stderr.strip() or f"exit code {r.returncode}"
+
+    def _check_not_stopped(self, stops: int, plan: LoadPlan, started: bool = False) -> None:
+        """Everything was stopped (a shutdown, a suspend) since this load began: whatever it started goes away too, and nothing else starts."""
+        if self._stops == stops:
+            return
+        if started:
+            self._remove(plan.container)
+        raise LaunchError(f"{plan.preset_id} was not loaded: every model was stopped meanwhile (the machine is being shut down or suspended)")
 
     def engine_of(self, image: str) -> tuple[str | None, str]:
         """Where `image` keeps the engine and who said so: (path, "config") from engine_paths in config.yaml, (path, "registered") from the node's own
@@ -335,12 +349,14 @@ class Launcher:
         return out
 
     def _command_containers(self) -> list[ContainerInfo]:
-        """The command presets whose server answers now, shown like a running container (name, cards, port)."""
+        """The command presets whose server answers now, shown like a running container (name, cards, port). A card the preset names and the machine does not have is left out."""
         out = []
+        here = set(self.config.gpus) - self.config.absent_cards() | {"cpu"}
         for p in self.presets.values():
             if p.command is None or not self._command_answers(p):
                 continue
-            cards = tuple(sorted({c for k in p.gpus for c in cards_for(k, sorted(self.config.gpus, key=int))}, key=int))
+            named = {c for k in p.gpus for c in (here - {"cpu"} if k == "both" else k.split(","))} & here
+            cards = tuple(sorted(named, key=lambda c: (c == "cpu", c if c == "cpu" else int(c))))
             out.append(ContainerInfo(self.name_of(p.id), p.id, "running", cards, p.port))
         return out
 
@@ -357,10 +373,11 @@ class Launcher:
 
     # ── actions ─────────────────────────────────────────────────────────────────────────────────
     def load(self, plan: LoadPlan, progress: Callable[[str], None] = lambda phase: None) -> dict:
+        stops = self._stops
         if not self._lock.acquire(blocking=False):
             raise Busy(self.busy_message())
         try:
-            return self._load_locked(plan, progress)
+            return self._load_locked(plan, stops, progress)
         finally:
             self._lock.release()
 
@@ -368,6 +385,7 @@ class Launcher:
                   on_step: Callable[[int, LoadPlan, str, str | None], None] = lambda *a: None) -> list[dict]:
         """Load several plans one after the other under a single lock (nothing can slip in between).
         If a step fails, the containers started by THIS call are removed again; other GPUs are never touched."""
+        stops = self._stops
         if not self._lock.acquire(blocking=False):
             raise Busy(self.busy_message())
         try:
@@ -376,13 +394,15 @@ class Launcher:
             for i, plan in enumerate(plans, 1):
                 progress(f"step {i}/{len(plans)}: {plan.preset_id} on gpu {plan.gpu}")
                 try:
-                    steps[i - 1].update(status="ok", **self._load_locked(plan, check_image=False))
+                    steps[i - 1].update(status="ok", **self._load_locked(plan, stops, check_image=False))
                     on_step(i, plan, "ok", None)
                 except LaunchError as e:
                     steps[i - 1].update(status="failed", error=str(e))
                     on_step(i, plan, "failed", str(e))
                     for done in reversed([s for s in steps[:i - 1] if s["status"] == "ok"]):
-                        self._remove(done["container"])
+                        if (why := self._remove(done["container"])) is not None:
+                            done["error"] = f"could not be removed again, it is still running: {why}"
+                            continue
                         done["status"] = "rolled_back"
                         on_step(done["step"], plans[done["step"] - 1], "rolled_back", None)
                     raise ProfileLoadFailed(f"step {i}/{len(plans)} ({plan.preset_id} on gpu {plan.gpu}) failed: {e}", steps) from None
@@ -390,7 +410,7 @@ class Launcher:
         finally:
             self._lock.release()
 
-    def _load_locked(self, plan: LoadPlan, progress: Callable[[str], None] = lambda phase: None, check_image: bool = True) -> dict:
+    def _load_locked(self, plan: LoadPlan, stops: int, progress: Callable[[str], None] = lambda phase: None, check_image: bool = True) -> dict:
         if check_image:
             self.check_images([plan])                              # before freeing anything: a missing image must not cost a running model
         progress("freeing the requested GPUs")
@@ -403,16 +423,19 @@ class Launcher:
                 continue
             if plan.cards == ("cpu",) and not plan.cpu_exclusive and not holds_port:
                 continue                                          # this preset shares the cpu with the others
-            self._remove(c.name)
+            if (why := self._remove(c.name)) is not None:            # its card is not free: a second model on it would fail or slow both down
+                raise LaunchError(f"{plan.preset_id} was not loaded: could not stop {c.name}, which holds what it needs: {why}")
             freed.append(c.name)
+        self._check_not_stopped(stops, plan)
         if plan.command is not None:
-            return self._start_command(plan, freed, progress)
+            return self._start_command(plan, stops, freed, progress)
         progress("starting the container")
         self.executor.run(["docker", "rm", "-f", plan.container])          # replace our own previous one, if any
         r = self.executor.run(plan.argv, timeout=120)
         if not r.ok:
             self.executor.run(["docker", "rm", "-f", plan.container])      # docker leaves it created when only the start failed (a port in use, a card that is gone)
             raise LaunchError(f"could not start {plan.container}: {r.stderr.strip() or 'exit code ' + str(r.returncode)}")
+        self._check_not_stopped(stops, plan, started=True)
         progress("waiting for the model to answer /health")
         host = self._probe_host()
         interval = self.config.health_interval_seconds
@@ -420,6 +443,7 @@ class Launcher:
         gave_up = False
         for n in range(1, steps + 1):
             self._sleep(interval)
+            self._check_not_stopped(stops, plan, started=True)
             if self._exited(plan.container):                               # the engine gave up (unknown architecture, no memory ...): no reason to wait for /health
                 gave_up = True
                 break
@@ -433,7 +457,7 @@ class Launcher:
         raise LaunchError(f"{plan.preset_id} {'stopped on its own' if gave_up else 'was not ready after ' + str(self.config.load_timeout_seconds) + 's'} and was removed. "
                           f"Last log lines:\n{(logs.stdout + logs.stderr).strip()}")
 
-    def _start_command(self, plan: LoadPlan, freed: list[str], progress: Callable[[str], None]) -> dict:
+    def _start_command(self, plan: LoadPlan, stops: int, freed: list[str], progress: Callable[[str], None]) -> dict:
         spec = plan.command
         if plan.container not in freed and self._command_answers(self.presets[plan.preset_id]):
             self.executor.run(self._command_argv(spec, spec.stop), timeout=120)      # a copy of itself is already running: replace it, as a container is replaced
@@ -441,6 +465,7 @@ class Launcher:
         r = self.executor.run(plan.argv, timeout=120)
         if not r.ok:
             raise LaunchError(f"could not start {plan.preset_id}: {(r.stderr or r.stdout).strip() or 'exit code ' + str(r.returncode)}")
+        self._check_not_stopped(stops, plan, started=True)
         progress("waiting for the server to answer " + spec.health_path)
         interval = self.config.health_interval_seconds
         limit = spec.timeout_seconds or self.config.load_timeout_seconds
@@ -448,6 +473,7 @@ class Launcher:
         preset = self.presets[plan.preset_id]
         for n in range(1, steps + 1):
             self._sleep(interval)
+            self._check_not_stopped(stops, plan, started=True)
             if self._command_answers(preset):
                 return {"ready": True, "preset": plan.preset_id, "gpu": plan.gpu, "port": plan.host_port, "context": 0, "container": plan.container,
                         "stopped": freed, "command": True, "address": str(self.config.model_address) if self.config.model_address is not None else "all interfaces",
@@ -469,7 +495,8 @@ class Launcher:
         try:
             name = self.name_of(preset_id)
             if self._command_preset_of(name) is not None:
-                self._remove(name)
+                if (why := self._remove(name)) is not None:
+                    raise LaunchError(f"could not stop {name}: {why}")
                 return {"stopped": name}
             r = self.executor.run(["docker", "rm", "-f", name])
             if not r.ok:
@@ -485,18 +512,17 @@ class Launcher:
         try:
             existing = {c.name for c in self.containers()}
             stopped = [n for n in names if n in existing]
-            for n in stopped:
-                self._remove(n)
+            failed = [f"{n}: {why}" for n in stopped if (why := self._remove(n)) is not None]
+            if failed:
+                raise LaunchError(f"could not stop {'; '.join(failed)}")
             return {"stopped": stopped, "not_found": [n for n in names if n not in existing]}
         finally:
             self._lock.release()
 
     def stop_all(self) -> list[str]:
-        names = []
-        for c in self.containers(running_only=True):
-            self._remove(c.name)
-            names.append(c.name)
-        return names
+        """Stop every model, for a shutdown or a suspend: at once, also while a load is running. That load sees it and gives up, taking away what it had started. -> the ones that are gone."""
+        self._stops += 1
+        return [c.name for c in self.containers(running_only=True) if self._remove(c.name) is None]
 
     def logs(self, preset_id: str, lines: int = 40) -> dict:
         self._require_known(preset_id)

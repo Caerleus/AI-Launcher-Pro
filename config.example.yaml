@@ -7,6 +7,7 @@ mode: operational          # read_only | operational (change it by hand on the m
 presets_dir: presets          # the node's live preset files (ignored by git); copy examples/presets/example-model.yaml to start
 audit_log: audit.jsonl
 # archive_dir: _archive        # full logs are moved here, numbered and dated; the node never deletes anything in it
+# clock_doubt_hours: 6         # readings dated later than now: the clock may only be behind (no battery, before the network answers), so they are believed this long; then they are left out and the hourly summary goes on
 # audit_max_mb: 20             # past this size the audit log goes to the archive and a new one starts; 0 = never
 # network: private          # private (default) = the one private IPv4 address above.
 #                            any = a public or IPv6 address, or 0.0.0.0; the node REFUSES to start with `any` and no token.
@@ -32,6 +33,7 @@ container_prefix: ainode-
 #   "2": {backend: nvidia, index: 0}                          # index as shown by nvidia-smi; no /dev/dri is handed over
 #   "3": {backend: vulkan, devices: [/dev/dri/renderD130]}    # vulkan and intel: render nodes under /dev/dri
 #   "4": {backend: intel,  devices: [/dev/dri/renderD131]}
+# Update hardware (the page, or `ainode hardware --write`) also writes each card's serial, unique_id: "...": the number then follows the card when the device files change.
 # A model runs on one backend: "both" (or a profile step) over cards of different backends is refused.
 gpus:
   "0": [/dev/dri/card1, /dev/dri/renderD128]

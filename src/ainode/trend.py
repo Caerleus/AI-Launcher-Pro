@@ -2,7 +2,8 @@
 
 The history (history.py) keeps every reading, but only for some hours. When an hour is over, its readings become the lowest, average and highest value of each series, in one JSON line.
 The line is made from the history itself, so an hour cut in two by a restart is still whole, and the hours the node was off have no line. An hour that does not come after the last
-line written is never written again: a clock that has gone back adds nothing.
+line written is never written again: a clock that has gone back adds nothing. Lines written while the clock was ahead stop this only for `doubt_hours`: then
+the hours since are written, and those lines are left out of what is read.
 `cards` says which card (its own serial) was behind each GPU number, because a card can move to another slot or another machine; null when the node started during that hour.
 """
 from __future__ import annotations
@@ -12,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .clockdoubt import ClockDoubt
 from .statefile import ends_with_newline, last_lines
 
 HOUR = 3600
@@ -19,8 +21,9 @@ PERIODS = {"hour": 13, "day": 10, "month": 7, "year": 4}                # how mu
 
 
 class Trend:
-    def __init__(self, path: Path | str, cards: Callable[[], dict] = dict, clock: Callable[[], float] = time.time):
+    def __init__(self, path: Path | str, cards: Callable[[], dict] = dict, clock: Callable[[], float] = time.time, doubt_hours: float = 6):
         self.path, self._cards, self._started = Path(path), cards, clock()
+        self._clock, self._doubt = clock, ClockDoubt(doubt_hours)
         self._seen: int | None = None                                    # the hour of the last look: one look per hour is enough
 
     def due(self, now: float) -> bool:
@@ -32,11 +35,20 @@ class Trend:
                 return int(row["t"] // HOUR)
         return -1
 
+    def _last_before(self, hour: int) -> int:
+        """The latest hour in the whole file that is not after `hour`."""
+        with self.path.open(encoding="utf-8", errors="replace") as f:
+            return max((h for line in f if (row := _row(line)) is not None and (h := int(row["t"] // HOUR)) <= hour), default=-1)
+
     def update(self, points: Iterable[tuple[float, dict]], now: float) -> None:
         """Write the hours that are over and not written yet. A failed write is tried again at the next hour: the readings are still in the history."""
         self._seen = int(now // HOUR)
         try:
             after, hours = self._last_written(), {}
+            if self._doubt.waiting(self._seen * HOUR, after * HOUR):
+                return
+            if after > self._seen:
+                after = self._last_before(self._seen)
             for t, values in points:
                 if after < (hour := int(t // HOUR)) < self._seen:
                     hours.setdefault(hour, []).append(values)
@@ -64,6 +76,7 @@ class Trend:
         `cards`: the serial behind each GPU number, one entry each time it changed."""
         periods: dict[str, dict] = {}
         cards: list[dict] = []
+        now = self._clock()
         try:
             lines = self.path.open(encoding="utf-8", errors="replace")
         except FileNotFoundError:
@@ -71,7 +84,7 @@ class Trend:
         if lines is not None:
             with lines:
                 for line in lines:
-                    if (row := _row(line)) is None:
+                    if (row := _row(line)) is None or row["t"] > now:
                         continue
                     when = row["time"]
                     if when[:len(since)] < since or (until and when[:len(until)] > until):
@@ -84,7 +97,7 @@ class Trend:
                         if series in name:
                             old = period["v"].setdefault(name, [low, 0.0, high, 0])
                             old[0], old[1], old[2], old[3] = min(old[0], low), old[1] + mean * n, max(old[2], high), old[3] + n
-        shown = list(periods)[-limit:]
+        shown = sorted(periods)[-limit:]
         names = sorted({n for p in shown for n in periods[p]["v"]})
         cell = lambda p, n: periods[p]["v"].get(n)                                      # noqa: E731
         return {"by": by, "total_periods": len(periods), "periods": shown, "hours": [periods[p]["hours"] for p in shown], "cards": cards,

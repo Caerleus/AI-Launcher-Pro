@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .gpuid import device_address
+from .gpuid import device_address, unique_id
 
 VENDORS = {"1002": "AMD", "8086": "Intel", "10de": "NVIDIA"}
 # vendor -> the backends that can drive it, best first (see docs/architecture.md, "GPU backends")
@@ -71,6 +71,11 @@ def detect(sys: Path = Path("/sys"), dev: Path = Path("/dev")) -> list[dict]:
                     "backends": backends, "suggested_backend": backends[0] if backends else None,
                     "usable": False if reason else None, "reason": reason or "not tested: the engine decides when a model is loaded"})
     return out
+
+
+def with_serials(found: list[dict], sys: Path = Path("/sys")) -> list[dict]:
+    """`detect`'s cards with `unique_id`, the card's own serial (None when the driver gives none): asked only when the hardware is written into config.yaml."""
+    return [{**g, "unique_id": unique_id(sys, g["pci_address"]) if g["pci_address"] else None} for g in found]
 
 
 def configured_nodes(gpus: dict[str, tuple[str, ...]]) -> set[str]:

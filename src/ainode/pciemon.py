@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .alerts import warning
 from . import gpuid
-from .statefile import READABLE, write_text
+from .statefile import READABLE, append_line, write_text
 
 KINDS = ("correctable", "nonfatal", "fatal")
 # PCI class (the high 16 bits of /sys/.../class) -> what the page shows. Anything not listed is "other".
@@ -108,8 +108,7 @@ class AerTracker:
 
     def _append(self, t: float, tot: dict) -> None:
         try:
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"t": t, "totals": tot}) + "\n")
+            append_line(self.path, json.dumps({"t": t, "totals": tot}))
         except OSError:
             pass
 
@@ -117,6 +116,11 @@ class AerTracker:
         """Takes a sample when the interval has passed since the last one (or `force`). Returns True when one was taken."""
         now = self._clock()
         with self._lock:
+            if self._samples and self._samples[-1][0] > now:                 # the clock went back: a later sample would keep the next ones out until its time comes
+                self._samples = deque((s for s in self._samples if s[0] <= now), maxlen=self._keep)
+                force = True
+                if self.path:
+                    self._write_all()
             if self._samples and not force and now - self._samples[-1][0] < self.interval:
                 return False
             self._devices = read_devices(self.sys, gpuid.unread_addresses(self.sys, self.no_read))

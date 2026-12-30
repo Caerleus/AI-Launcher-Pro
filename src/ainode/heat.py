@@ -88,6 +88,13 @@ class HeatWatch:
         return out
 
 
+def _is_event(e) -> bool:
+    """A line of the audit log as `_write` made it: anything else is left out, it must never keep the node from starting."""
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)                     # noqa: E731
+    return (isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("alarm", "level", "text")) and all(number(e.get(k)) for k in ("first", "last", "times"))
+            and (e.get("value") is None or number(e["value"])))
+
+
 class AlertMemory:
     def __init__(self, keep_s: float, quiet_s: float, write: Callable[[dict, bool], None], clock: Callable[[], float] = time.time):
         """`write(event, over)` puts a line in the audit log; `keep_s` 0 = nothing is remembered."""
@@ -115,7 +122,7 @@ class AlertMemory:
                 if a.level == "crit":
                     e["level"] = "crit"
             for key, e in list(self._events.items()):
-                if e["open"] and t - e["last"] > self.quiet_s:
+                if e["open"] and not 0 <= t - e["last"] <= self.quiet_s:              # also when the clock went back
                     e["open"] = False
                     lines.append((dict(e), True))
                 if not e["open"] and not 0 <= t - e["last"] <= max(self.keep_s, self.quiet_s):
@@ -127,7 +134,7 @@ class AlertMemory:
         """What the audit log says of the last hours, oldest first, after a restart."""
         with self._lock:
             for e in events:
-                if isinstance(e, dict) and {"alarm", "level", "text", "first", "last", "times"} <= set(e) and 0 <= self._clock() - e["last"] <= self.keep_s and e["alarm"] not in self._now:
+                if _is_event(e) and 0 <= self._clock() - e["last"] <= self.keep_s and e["alarm"] not in self._now:
                     self._events[e["alarm"]] = {"value": None, **e, "open": False}
 
     def recent(self) -> list[dict]:
