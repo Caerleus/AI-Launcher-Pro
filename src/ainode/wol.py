@@ -21,10 +21,10 @@ def normalize_mac(value: object) -> str:
     """`AA-BB-CC-DD-EE-FF`, `aa:bb:cc:dd:ee:ff` or `aabbccddeeff` -> `aa:bb:cc:dd:ee:ff`. A multicast or broadcast MAC is refused: it is
     never the address of one machine, and sending a magic packet to it would try to wake several (or all) at once."""
     if not isinstance(value, str):
-        raise MacError("the MAC address must be written in quotes, like \"00:e0:4c:1b:c3:f2\" (an unquoted value may be read as a number)")
+        raise MacError("the MAC address must be written in quotes, like \"02:00:00:aa:bb:01\" (an unquoted value may be read as a number)")
     text = value.strip().lower()
     if not _MAC.match(text):
-        raise MacError(f"{value!r} is not a MAC address (six hex pairs like 00:e0:4c:1b:c3:f2)")
+        raise MacError(f"{value!r} is not a MAC address (six hex pairs like 02:00:00:aa:bb:01)")
     digits = re.sub(r"[:-]", "", text)
     if int(digits[:2], 16) & 1:
         raise MacError(f"{value!r} is a multicast or broadcast address, not the address of one machine")

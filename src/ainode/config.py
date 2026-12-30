@@ -699,7 +699,7 @@ def load_config(path: str | Path) -> NodeConfig:
         gpu_health = parse_gpu_health(raw.get("gpu_health"))
         gpu_no_read = raw.get("gpu_no_read") or []
         if not isinstance(gpu_no_read, list) or len(gpu_no_read) > 16 or any(not isinstance(g, str) or not (gpuid.normalise(g) or re.fullmatch(r"[0-9a-fA-F]{8,32}", g)) for g in gpu_no_read):
-            raise ValueError("gpu_no_read must be a list of cards in quotes, each by its unique_id (\"c30a40e1732c7312\") or PCI address (\"0000:46:00.0\")")
+            raise ValueError("gpu_no_read must be a list of cards in quotes, each by its unique_id (\"0123456789abcd01\") or PCI address (\"0000:46:00.0\")")
         gpu_heat = parse_gpu_heat(raw.get("gpu_heat"), map(str, gpus))
     except ValueError as e:
         raise ConfigError(str(e)) from None

@@ -13,7 +13,7 @@ from ainode.permissions import Level
 from conftest import FakeExecutor, ok, write_config
 
 SICK, GOOD = "0000:03:00.0", "0000:0b:00.0"
-UID = "c30a40e1732c7312"
+UID = "0123456789abcd01"
 # what the driver and the kernel keep in memory: which card it is, never how it is
 IDENTITY = {"class", "vendor", "device", "uevent", "unique_id", "subsystem_vendor", "subsystem_device", "revision", "boot_vga", "mem_info_vram_total", "name"}
 
@@ -45,7 +45,7 @@ def card(sys, address, uid, n):
 def machine(make_service, hermetic_machine, monkeypatch):
     sys = hermetic_machine / "sys"
     card(sys, SICK, UID, 1)
-    card(sys, GOOD, "1fc8510172df888f", 0)
+    card(sys, GOOD, "0123456789abcd02", 0)
     cpu = sys / "class/hwmon/hwmon9"
     cpu.mkdir()
     (cpu / "name").write_text("k10temp")
@@ -120,7 +120,7 @@ def test_the_other_card_is_still_read_and_the_unread_one_says_why(machine):
 
 
 def test_a_wrong_value_is_refused(tmp_path):
-    for bad in ("c30a40e1732c7312", ["../x"], [3], ["zz"]):
+    for bad in ("0123456789abcd01", ["../x"], [3], ["zz"]):
         with pytest.raises((ConfigError, ValueError), match="gpu_no_read"):
             load_config(write_config(tmp_path, gpu_no_read=bad))
 

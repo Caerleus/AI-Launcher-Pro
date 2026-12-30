@@ -14,7 +14,7 @@ SYSTEM = {"boot": "2026-11-11T08:00:00.0000000Z", "os": "Microsoft Windows 10 Pr
           "cpu": {"name": "Intel(R) Xeon(R) CPU E5-2680 v2 @ 2.80GHz", "cores": 10, "threads": 20, "mhz": 2800, "max_mhz": 2800, "load": 12, "socket": "SOCKET 0"},
           "disks": [{"name": "C:", "label": "Windows", "size": 214748364800, "free": 107374182400}],
           "pagefile": {"total_mb": 4096, "used_mb": 512}, "battery": [], "thermal": []}
-NETWORK = {"adapters": [{"name": "Ethernet", "desc": "Realtek PCIe GbE", "idx": 7, "mac": "00-E0-4C-1B-C3-F2", "status": "Up", "speed": 1000000000,
+NETWORK = {"adapters": [{"name": "Ethernet", "desc": "Realtek PCIe GbE", "idx": 7, "mac": "02-00-00-AA-BB-01", "status": "Up", "speed": 1000000000,
                          "hardware": True, "virtual": False, "media": "802.3"},
                         {"name": "Wi-Fi", "desc": "Intel Wireless", "idx": 9, "mac": "AA-BB-CC-00-11-22", "status": "Disconnected", "speed": 0,
                          "hardware": True, "virtual": False, "media": "Native 802.11"},
@@ -84,12 +84,12 @@ def test_uptime_memory_and_system_text(host):
 def test_network_wake_paths_only_the_wired_adapter_with_magic_packet_enabled(host):
     ids = host.identity()
     by_name = {i["name"]: i for i in ids["interfaces"]}
-    assert by_name["Ethernet"]["mac"] == "00:e0:4c:1b:c3:f2" and by_name["Ethernet"]["medium"] == "wired"
+    assert by_name["Ethernet"]["mac"] == "02:00:00:aa:bb:01" and by_name["Ethernet"]["medium"] == "wired"
     assert by_name["Ethernet"]["ipv4"] == [{"address": "172.16.1.15", "prefix": 24, "dynamic": False, "broadcast": "172.16.1.255"}]
     assert by_name["Wi-Fi"]["wake"]["can_wake_node"] is False and "wifi" in by_name["Wi-Fi"]["wake"]["reason"]
     assert by_name["vEthernet (Default Switch)"]["medium"] == "virtual"
-    assert ids["wake_paths"] == [{"interface": "Ethernet", "mac": "00:e0:4c:1b:c3:f2", "broadcast": ["172.16.1.255"], "wake_on_lan_enabled": True}]
-    assert host.inventory()["interfaces"][0] == {"name": "Ethernet", "mac": "00:e0:4c:1b:c3:f2", "state": "up", "speed_mbps": 1000, "ipv6_enabled": False}
+    assert ids["wake_paths"] == [{"interface": "Ethernet", "mac": "02:00:00:aa:bb:01", "broadcast": ["172.16.1.255"], "wake_on_lan_enabled": True}]
+    assert host.inventory()["interfaces"][0] == {"name": "Ethernet", "mac": "02:00:00:aa:bb:01", "state": "up", "speed_mbps": 1000, "ipv6_enabled": False}
 
 
 def test_wake_on_lan_not_enabled_or_unknown():

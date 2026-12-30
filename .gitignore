@@ -22,7 +22,10 @@ profiles/*.yaml
 .ainode-installer
 # ssh keys and known_hosts files the node uses for model_copy_ssh (ssh_sources) live in the node's folder and never in git
 *.key
+*.key.pub
 *.known
+# curl files hold a token
+*.curl
 pcie_errors.jsonl
 gpu_canary.json
 gpu_load_test.json

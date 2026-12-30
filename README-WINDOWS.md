@@ -83,11 +83,11 @@ Start-Sleep 8
 curl.exe -m 5 http://<ip of this machine>:8700/health
 ```
 
-**Fixed IPv4 and no IPv6** (a test box should keep its address). Keep the values the router gave: read them first with `Get-NetIPConfiguration`. Example for `192.168.129.112/23`, gateway `192.168.128.1`:
+**Fixed IPv4 and no IPv6** (a test box should keep its address). Keep the values the router gave: read them first with `Get-NetIPConfiguration`. Example for `192.168.1.50/24`, gateway `192.168.1.1`:
 
 ```
-netsh interface ip set address name="Ethernet" source=static addr=192.168.129.112 mask=255.255.254.0 gateway=192.168.128.1 gwmetric=1
-Set-DnsClientServerAddress -InterfaceAlias "Ethernet" -ServerAddresses 1.1.1.1,192.168.128.1
+netsh interface ip set address name="Ethernet" source=static addr=192.168.1.50 mask=255.255.255.0 gateway=192.168.1.1 gwmetric=1
+Set-DnsClientServerAddress -InterfaceAlias "Ethernet" -ServerAddresses 1.1.1.1,192.168.1.1
 Disable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6
 ```
 

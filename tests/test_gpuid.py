@@ -68,8 +68,8 @@ def test_a_serial_of_zeros_or_none_is_no_serial(tmp_path):
     assert gpuid.unique_id(tmp_path, SLOTS["0"]) is None
     put(base / "unique_id", "0000000000000000")
     assert gpuid.unique_id(tmp_path, SLOTS["0"]) is None
-    put(base / "unique_id", "1fc8510172df888f")
-    assert gpuid.unique_id(tmp_path, SLOTS["0"]) == "1fc8510172df888f"
+    put(base / "unique_id", "0123456789abcd02")
+    assert gpuid.unique_id(tmp_path, SLOTS["0"]) == "0123456789abcd02"
 
 
 def test_hardware_update_says_which_card_nodes_moved(make_service, monkeypatch):

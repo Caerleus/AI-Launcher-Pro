@@ -18,7 +18,7 @@ from ainode.wol import MacError, magic_packet, normalize_mac, send_magic_packet
 
 from conftest import PORT, FakeExecutor, ok, write_config
 
-MAC = "00:e0:4c:1b:c3:f2"
+MAC = "02:00:00:aa:bb:01"
 PEERS = [{"name": "node_b", "mac": MAC, "broadcast": "172.16.1.255"}, {"name": "nas", "mac": "AA-BB-CC-DD-EE-01", "broadcast": "10.0.0.255"}]
 
 
@@ -36,9 +36,9 @@ class Sender:
 
 # ── the packet ────────────────────────────────────────────────────────────────────────────────────
 def test_magic_packet_is_six_ff_then_the_mac_sixteen_times():
-    expected = b"\xff" * 6 + bytes([0x00, 0xE0, 0x4C, 0x1B, 0xC3, 0xF2]) * 16
+    expected = b"\xff" * 6 + bytes([0x02, 0x00, 0x00, 0xAA, 0xBB, 0x01]) * 16
     assert magic_packet(MAC) == expected and len(expected) == 102
-    assert magic_packet("00-E0-4C-1B-C3-F2") == expected == magic_packet("00e04c1bc3f2")          # any spelling of the same address
+    assert magic_packet("02-00-00-AA-BB-01") == expected == magic_packet("020000aabb01")          # any spelling of the same address
 
 
 @pytest.mark.parametrize("given", ["AA:BB:CC:DD:EE:01", "aa-bb-cc-dd-ee-01", "aabbccddee01", " Aa:Bb:Cc:Dd:Ee:01 "])
@@ -218,9 +218,9 @@ def fake_sys(tmp_path):
             if wakeup:
                 (d / "device" / "power" / "wakeup").write_text(wakeup + "\n")
     nic("lo", "00:00:00:00:00:00", "unknown")
-    nic("eth0", "00:e0:4c:1b:c3:f2", "up", device=True, wakeup="enabled")
-    nic("eth1", "00:e0:4c:1b:c3:f3", "down", device=True, wakeup="disabled")
-    nic("eth2", "00:e0:4c:1b:c3:f4", "up", device=True)                    # a physical card the kernel does not report as able to wake
+    nic("eth0", "02:00:00:aa:bb:01", "up", device=True, wakeup="enabled")
+    nic("eth1", "02:00:00:aa:bb:02", "down", device=True, wakeup="disabled")
+    nic("eth2", "02:00:00:aa:bb:03", "up", device=True)                    # a physical card the kernel does not report as able to wake
     nic("docker0", "02:42:ac:11:00:01", "up")
     nic("tun0", "ee:ee:ee:ee:ee:ee", "unknown")
     return tmp_path / "sys"
@@ -230,7 +230,7 @@ def test_identity_reports_mac_ipv4_broadcast_and_wol(fake_sys):
     ident = identity.collect(FakeExecutor({IP_ARGV: ok(IP_ARGV, IP_JSON)}), fake_sys)
     by = {i["name"]: i for i in ident["interfaces"]}
     assert list(by) == ["docker0", "eth0", "eth1", "eth2", "tun0"]                                  # lo is left out
-    assert by["eth0"]["mac"] == "00:e0:4c:1b:c3:f2" and by["eth0"]["state"] == "up" and by["eth0"]["kind"] == "physical"
+    assert by["eth0"]["mac"] == "02:00:00:aa:bb:01" and by["eth0"]["state"] == "up" and by["eth0"]["kind"] == "physical"
     assert by["eth0"]["ipv4"] == [{"address": "172.16.1.10", "prefix": 24, "dynamic": False, "broadcast": "172.16.1.255"},
                                   {"address": "10.9.0.4", "prefix": 16, "dynamic": False, "broadcast": "10.9.255.255"}]
     assert by["eth0"]["wol"] == {"supported": True, "enabled": True, "source": "sysfs"}

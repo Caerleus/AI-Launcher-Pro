@@ -16,7 +16,7 @@ audit_log: audit.jsonl
 #                            with network: private and count as private for model_bind and doctor. Empty (default) = nothing extra.
 #                            Each entry is a CIDR (/32 and /128 = one address); anything wider than /8 (IPv4) or /16 (IPv6) is refused.
 # peers:                    # neighbours this node may wake with Wake-on-LAN (node_wake); empty = none. MAC IN QUOTES (YAML reads some unquoted ones as numbers).
-#   - {name: node_b, mac: "00:e0:4c:1b:c3:f2", broadcast: 172.16.1.255}   # broadcast = the subnet broadcast of THAT machine's LAN (private only)
+#   - {name: node_b, mac: "02:00:00:aa:bb:01", broadcast: 172.16.1.255}   # broadcast = the subnet broadcast of THAT machine's LAN (private only)
 # tls_cert: cert.pem        # optional, both or neither: serve HTTPS (URLs then start with https://)
 # tls_key: key.pem          #   with `network: any` and no TLS, doctor warns that the token travels in clear text
 # allowed_hosts: [node.example.com]   # extra names a client may put in the Host header (names only, no scheme or port)
@@ -97,7 +97,7 @@ health_interval_seconds: 2
 # trend_file: trend.jsonl
 # Heat: a card at hot_c or more in hot_readings of the readings of the last window_s seconds is critical. fan_low_*: a card at that temperature while its own fan stays below that duty
 # for that long (a driver's automatic mode that lets it cook); it needs own_fan, the numbers in gpus: that have a fan of their own (a passive card reports a fan that is not there).
-# gpu_no_read: ["c30a40e1732c7312"]   # cards the node must never read, by unique_id (the same in every slot) or PCI address: no rocm-smi, no lspci -vv, no sensors, no clocks,
+# gpu_no_read: ["0123456789abcd01"]   # cards the node must never read, by unique_id (the same in every slot) or PCI address: no rocm-smi, no lspci -vv, no sensors, no clocks,
 #                             # no load test on them. Models can still be loaded. The other cards are then read from /sys. The fan daemon has its own config and is not covered.
 # gpu_heat:
 #   hot_c: 90

@@ -444,7 +444,7 @@ def test_a_node_without_a_load_test_runs_nothing(make_service):
 
 
 # ── a result belongs to a card, not to a slot ────────────────────────────────────────────────────
-HEALTHY, SLOW = "a25e416172e62690", "c30a40e1732c7312"
+HEALTHY, SLOW = "0123456789abcd03", "0123456789abcd01"
 
 
 def test_the_best_speed_follows_the_card_and_not_the_slot(tmp_path):

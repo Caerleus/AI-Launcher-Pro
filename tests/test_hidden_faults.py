@@ -118,8 +118,8 @@ def test_the_middle_card_is_taken_out_and_the_others_keep_their_numbers(tmp_path
 def test_the_serial_is_read_from_the_driver_and_checked_in_the_config(tmp_path):
     device = tmp_path / "bus/pci/devices/0000:43:00.0"
     device.mkdir(parents=True)
-    (device / "unique_id").write_text("c30a40e1732c7312\n")
-    assert [g["unique_id"] for g in with_serials([{"pci_address": "0000:43:00.0"}, {"pci_address": None}], tmp_path)] == ["c30a40e1732c7312", None]
+    (device / "unique_id").write_text("0123456789abcd01\n")
+    assert [g["unique_id"] for g in with_serials([{"pci_address": "0000:43:00.0"}, {"pci_address": None}], tmp_path)] == ["0123456789abcd01", None]
     with pytest.raises(ConfigError, match="unique_id must be the card's serial in quotes"):
         load_config(write_config(tmp_path, gpus={"0": {"backend": "rocm", "devices": ["/dev/dri/renderD128"], "unique_id": 12345678}}))
 

@@ -23,14 +23,14 @@ def test_token_file_is_restricted_when_written_on_windows(tmp_path, monkeypatch)
         returncode, stdout, stderr = 0, "", ""
 
     monkeypatch.setattr(tokens, "_WINDOWS", True)
-    monkeypatch.setenv("USERNAME", "giuseppe")
+    monkeypatch.setenv("USERNAME", "owner")
     monkeypatch.setenv("USERDOMAIN", "WINBOX")
     monkeypatch.setattr(tokens.subprocess, "run", lambda argv, **kw: calls.append(argv) or Done())
     target = tmp_path / "token.txt"
     tokens._write_private(target, "secret\n", exclusive=True)
     assert target.read_text() == "secret\n"
     assert calls and calls[0][0] == "icacls.exe" and calls[0][1] == str(target)
-    assert r"WINBOX\giuseppe:(F)" in calls[0]
+    assert r"WINBOX\owner:(F)" in calls[0]
 
 
 def test_a_failing_icacls_does_not_stop_the_token_from_being_written(tmp_path, monkeypatch):
