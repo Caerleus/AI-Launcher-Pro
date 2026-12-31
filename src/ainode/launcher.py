@@ -471,7 +471,8 @@ class Launcher:
         if not r.ok:
             if r.returncode == TIMED_OUT:                                            # cut off half way: what it had started may still be coming up
                 self.executor.run(self._command_argv(spec, spec.stop), timeout=120)
-            raise LaunchError(f"could not start {plan.preset_id}: {(r.stderr or r.stdout).strip() or 'exit code ' + str(r.returncode)}")
+            said = "\n".join(t for t in (r.stdout.strip(), r.stderr.strip()) if t)      # both: a script may print its reason on one and a tool it calls a detail on the other
+            raise LaunchError(f"could not start {plan.preset_id}: {said or 'exit code ' + str(r.returncode)}")
         self._check_not_stopped(stops, plan, started=True)
         progress("waiting for the server to answer " + spec.health_path)
         interval = self.config.health_interval_seconds

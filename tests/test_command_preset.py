@@ -111,6 +111,9 @@ def test_a_command_that_fails_to_start_says_why(make_service, tmp_path, monkeypa
     world.docker.handler = lambda a: CommandResult(tuple(a), 3, "", "no venv") if START in a else inner(a)
     with pytest.raises(LaunchError, match="could not start cmd-model: no venv"):
         launcher.load(launcher.plan("cmd-model", "0,1"))
+    world.docker.handler = lambda a: CommandResult(tuple(a), 1, "ERROR: the card is busy\n", "curl: (7) refused\n") if START in a else inner(a)
+    with pytest.raises(LaunchError, match="(?s)ERROR: the card is busy.*curl: .7. refused"):
+        launcher.load(launcher.plan("cmd-model", "0,1"))
 
 
 # ── stopping ──────────────────────────────────────────────────────────────────────────────────────
