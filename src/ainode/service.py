@@ -544,10 +544,11 @@ class NodeService:
 
     def _read_models(self, remember: bool = False) -> list[dict]:
         """One entry per running model container: its health, slots and (when started with --metrics) its counters and the speed since the last reading."""
-        host, out = self._probe_host(), []
+        out = []
         for c in self.launcher.containers(running_only=True):
             if c.port is None:
                 continue
+            host = self.launcher.host_of(c.preset)
             entry: dict[str, Any] = {"preset": c.preset, "port": c.port, "state": c.state, "gpus": list(c.gpus)}
             health = self._http_get(host, c.port, "/health")
             entry["healthy"] = bool(health and health[0] == 200)
@@ -1437,7 +1438,7 @@ class NodeService:
         container = next((c for c in self.launcher.containers(running_only=True) if c.preset == preset and c.port is not None), None)
         if container is None:
             raise ActionFailed(f"preset {preset!r} is not loaded: load it first (preset_load_start)")
-        host = self._probe_host()
+        host = self.launcher.host_of(preset)
         slots = self._http_get(host, container.port, "/slots")
         info = inference.parse_slots(slots[1]) if slots and slots[0] == 200 else None
         context = info["context"] if info else None

@@ -6,6 +6,7 @@ size within the preset's limits, nothing else.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,7 @@ class CommandSpec(BaseModel):
     stop: list[str] = Field(min_length=1)
     workdir: str | None = None                       # absolute path the commands run in (default: the node's own)
     env: dict[str, str] = Field(default_factory=dict)
+    host: str | None = None                          # where the server listens when it is not the node's own model address (an IPv4 of this machine: loopback, docker's bridge)
     health_path: str = Field("/v1/models", pattern=r"^/[A-Za-z0-9._~/-]{0,200}$")
     timeout_seconds: int | None = Field(None, ge=10, le=3600)      # how long to wait for health (default: the node's load_timeout_seconds)
     log: str | None = None                           # absolute path of the server's own log file: preset_log shows its last lines
@@ -88,6 +90,16 @@ class CommandSpec(BaseModel):
         if not v[0].startswith("/"):
             raise ValueError("the first argument must be the absolute path of a program or script")
         return v
+
+    @field_validator("host")
+    @classmethod
+    def _host(cls, v: str | None) -> str | None:
+        try:
+            if v is None or ((a := ipaddress.IPv4Address(v)).is_private and not a.is_unspecified):
+                return v
+        except ValueError:
+            pass
+        raise ValueError("must be a private IPv4 address of this machine, like 127.0.0.1 or 172.17.0.1")
 
     @field_validator("workdir", "log")
     @classmethod

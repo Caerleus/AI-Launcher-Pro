@@ -21,7 +21,7 @@ from . import gpuid, inventory, models
 from .config import ConfigError, NodeConfig, url_host
 from .inventory import LEVELS
 from .engines import EngineStore
-from .executor import Executor
+from .executor import TIMED_OUT, Executor
 from .gpubackends import GPU_LABEL, backend_for
 from .presets import CommandSpec, Preset
 
@@ -246,7 +246,7 @@ class Launcher:
         return preset if preset is not None and preset.command is not None else None
 
     def _command_answers(self, preset: Preset) -> bool:
-        got = http_get(self._probe_host(), preset.port, preset.command.health_path)
+        got = http_get(self.host_of(preset.id), preset.port, preset.command.health_path)
         return got is not None and got[0] == 200
 
     def _remove(self, name: str) -> str | None:
@@ -297,6 +297,11 @@ class Launcher:
         if address.is_unspecified:
             return "::1" if address.version == 6 else "127.0.0.1"
         return str(address)
+
+    def host_of(self, preset_id: str | None) -> str:
+        """Where the model of this preset answers: the address its command says, else the one every model is published on."""
+        command = getattr(self.presets.get(preset_id), "command", None)
+        return command.host if command is not None and command.host else self._probe_host()
 
     def image_problem(self, image: str) -> str | None:
         """Why `image` cannot be used on this machine (one `docker image inspect`), or None when it is here."""
@@ -462,8 +467,10 @@ class Launcher:
         if plan.container not in freed and self._command_answers(self.presets[plan.preset_id]):
             self.executor.run(self._command_argv(spec, spec.stop), timeout=120)      # a copy of itself is already running: replace it, as a container is replaced
         progress("starting the command")
-        r = self.executor.run(plan.argv, timeout=120)
+        r = self.executor.run(plan.argv, timeout=max(120, spec.timeout_seconds or 0))
         if not r.ok:
+            if r.returncode == TIMED_OUT:                                            # cut off half way: what it had started may still be coming up
+                self.executor.run(self._command_argv(spec, spec.stop), timeout=120)
             raise LaunchError(f"could not start {plan.preset_id}: {(r.stderr or r.stdout).strip() or 'exit code ' + str(r.returncode)}")
         self._check_not_stopped(stops, plan, started=True)
         progress("waiting for the server to answer " + spec.health_path)
@@ -476,7 +483,7 @@ class Launcher:
             self._check_not_stopped(stops, plan, started=True)
             if self._command_answers(preset):
                 return {"ready": True, "preset": plan.preset_id, "gpu": plan.gpu, "port": plan.host_port, "context": 0, "container": plan.container,
-                        "stopped": freed, "command": True, "address": str(self.config.model_address) if self.config.model_address is not None else "all interfaces",
+                        "stopped": freed, "command": True, "address": spec.host or str(self.config.model_address) if self.config.model_address is not None else "all interfaces",
                         "seconds": round(n * interval, 1)}
         self.executor.run(self._command_argv(spec, spec.stop), timeout=120)          # never leave a half-started server behind
         raise LaunchError(f"{plan.preset_id} was not ready after {limit}s and was stopped (GET {spec.health_path} on port {plan.host_port} never answered 200)."

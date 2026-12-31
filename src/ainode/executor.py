@@ -11,6 +11,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Protocol, Sequence
 
+TIMED_OUT = 124                                     # exit code of a command stopped by its timeout (the one of `timeout`)
+
 
 class CommandError(Exception):
     """The command could not even be attempted (bad arguments)."""
@@ -88,7 +90,7 @@ class SubprocessExecutor:
         if code is not None:                             # the command itself had ended: a program it left in the background was holding the output open, and goes on
             note = f"finished, but a program left in the background kept the output open for {timeout:g}s: send its output to a file"
         else:
-            note, code = f"timed out after {timeout:g}s", 124
+            note, code = f"timed out after {timeout:g}s", TIMED_OUT
             _stop_tree(p)
             try:
                 out, err = p.communicate(timeout=KILL_GRACE)

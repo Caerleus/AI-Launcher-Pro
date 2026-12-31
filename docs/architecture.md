@@ -307,13 +307,14 @@ command:
   stop: [/home/me/strata-stop.sh]      # must end it and tolerate "nothing running"
   workdir: /home/me                    # optional (run with `env -C`)
   env: {SOME_VAR: "1"}                 # optional
+  host: 172.17.0.1                     # optional: where the server listens, when it is not the address models are published on
   health_path: /v1/models              # ready and running = GET on `port` answers 200 (default /v1/models)
   timeout_seconds: 300                 # optional, default load_timeout_seconds
   log: /home/me/strata.log             # optional: what preset_log shows (its last lines)
 ```
 
 - No `file`, `folders`, `image`, `images`, `context`, `args` or `backends` (the commands do all of it); `context` cannot be asked for it.
-- Loading it frees the cards it lists (containers are removed, other command presets are stopped with their `stop`), runs `start`, waits for `health_path`, and on a timeout runs `stop`.
+- Loading it frees the cards it lists (containers are removed, other command presets are stopped with their `stop`), runs `start` (which may take up to `timeout_seconds`, 120 at least), waits for `health_path`, and on a timeout runs `stop`.
 - While it answers it appears in `node_containers`-style lists as running on its cards and port, so a profile step `{preset, gpu: "1,2"}` is "loaded" and loading a model on those cards stops it with `stop`. `preset_stop` and `profile_stop` run `stop`.
 - Only the owner's preset files can hold commands: nothing a client sends (MCP, REST, the page) can add or change one, and a client never supplies an argument of them.
 - The node does not follow the server's output and does not restart it; `start` must leave it running when the node restarts (a docker container survives that, a child process of the node would not).

@@ -6,7 +6,7 @@ from ainode import launcher as launcher_mod
 from ainode.launcher import BadRequest, LaunchError
 from ainode.presets import Preset
 
-from conftest import FakeDocker, add_profile, ok
+from conftest import CommandResult, FakeDocker, add_profile, ok
 
 START, STOP = "/opt/srv/start.sh", "/opt/srv/stop.sh"
 
@@ -168,3 +168,35 @@ def test_a_profile_can_hold_a_command_step_but_no_context(make_service, tmp_path
 def test_the_models_scan_and_doctor_skip_a_command_preset(make_service, tmp_path, monkeypatch):
     _, svc, _ = make(make_service, tmp_path, monkeypatch)
     assert svc.node_models()["missing"] == []
+
+
+# ── a server on another address of the machine (docker's bridge) ──────────────────────────────────
+def test_a_server_that_listens_on_another_address_is_found_there(make_service, tmp_path, monkeypatch):
+    world, svc, launcher = make(make_service, tmp_path, monkeypatch, command={"host": "172.17.0.1"})
+    asked = []
+    monkeypatch.setattr(launcher_mod, "http_get", lambda host, port, path, timeout=3.0: asked.append(host) or ((200, "{}") if world.up and host == "172.17.0.1" else None))
+    svc._http_get = lambda host, port, path, timeout=3.0: asked.append(host)
+    assert launcher.load(launcher.plan("cmd-model", "0,1"))["address"] == "172.17.0.1"
+    assert [m["preset"] for m in svc._read_models()] == ["cmd-model"] and set(asked) == {"172.17.0.1"}
+    assert launcher.host_of("another") == launcher.host_of(None) == launcher._probe_host() != "172.17.0.1"
+
+
+@pytest.mark.parametrize("host", ["8.8.8.8", "0.0.0.0", "example.com", "172.17.0.1/16", ""])
+def test_the_address_of_a_command_is_one_of_the_private_network(host):
+    with pytest.raises(ValueError, match="private IPv4"):
+        Preset(id="x", port=8100, gpus={"0": {}}, command={"start": ["/a"], "stop": ["/b"], "host": host})
+
+
+def test_a_start_cut_off_by_the_timeout_leaves_nothing_behind(make_service, tmp_path, monkeypatch):
+    world, _, launcher = make(make_service, tmp_path, monkeypatch, command={"timeout_seconds": 400})
+    inner, limits = world.docker.handler, []
+
+    def handler(argv):
+        r = inner(argv)
+        return CommandResult(argv, 124, "", "timed out") if START in argv else r
+    world.docker.handler = handler
+    run = world.docker.run
+    world.docker.run = lambda argv, timeout=30.0: (limits.append(timeout) if START in argv else None) or run(argv, timeout)
+    with pytest.raises(LaunchError, match="timed out"):
+        launcher.load(launcher.plan("cmd-model", "0,1"))
+    assert world.up is False and world.calls[-1] == (STOP,) and limits == [400]
