@@ -398,3 +398,15 @@ def test_a_rocm_card_that_rocm_smi_does_not_list_is_unavailable(make_service):
     ex = FakeExecutor(handler=docker_ok({tuple(ROCM_QUERY): ok(ROCM_QUERY, "GPU[0]\t\t: GPU use (%): 3\n")}))
     g = make_service(ex).dispatch("node_gpu", {}, "t")["gpus"]
     assert g[0]["available"] is True and g[1]["available"] is False and "does not list GPU 1" in g[1]["reason"]
+
+
+def test_the_power_rocm_smi_does_not_know_is_read_from_the_driver(make_service, tmp_path):
+    # kernel 7: power1_input only, no power1_average; rocm-smi answers "get_power_avg, Not supported" (seen on a real MI50)
+    device = tmp_path / "sys/bus/pci/devices/0000:03:00.0"
+    (device / "hwmon/hwmon4").mkdir(parents=True)
+    (device / "hwmon/hwmon4/power1_input").write_text("17000000\n")
+    (tmp_path / "sys/class/drm/renderD128").mkdir(parents=True)
+    (tmp_path / "sys/class/drm/renderD128/device").symlink_to(device)
+    text = "GPU[0]\t\t: PCI Bus: 0000:03:00.0\nGPU[0]\t\t: get_power_avg, Not supported on the given system\nGPU[0]\t\t: GPU use (%): 0\nGPU[0]\t\t: Average Graphics Package Power (W): N/A\n"
+    svc = service(make_service, tmp_path, {tuple(ROCM_QUERY): ok(ROCM_QUERY, text)}, gpus={"0": {"backend": "rocm", "devices": ["/dev/dri/renderD128"]}})
+    assert [(g["available"], g["power_w"]) for g in svc.dispatch("node_gpu", {}, "t")["gpus"]] == [(True, 17.0)]

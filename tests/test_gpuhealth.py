@@ -138,7 +138,7 @@ def test_a_machine_without_gpus_or_with_the_check_off_says_so(tmp_path):
 
 @pytest.mark.parametrize("bad", [{"clock_min_pct": 0}, {"clock_min_pct": True}, {"nope": 1}, {"enabled": "yes"}, {"confirm_samples": 5, "history": 3},
                                  {"expected": {"43:00": {}}}, {"expected": {"43:00.0": {"perf_level": "fast"}}}, {"expected": {"43:00.0": {"x": 1}}},
-                                 {"expected": {"43:00.0": {"link_width": 3}}}, {"probe_interval_seconds": 99}, "text"])
+                                 {"expected": {"43:00.0": {"link_width": 3}}}, {"expected": {"43:00.0": {"power_cap_w": []}}}, {"expected": {"43:00.0": {"power_cap_w": [150, "x"]}}}, {"probe_interval_seconds": 99}, "text"])
 def test_bad_settings_are_refused_with_a_reason(bad):
     with pytest.raises(ValueError):
         gpuhealth.parse_settings(bad)
@@ -580,3 +580,18 @@ def test_a_pass_that_could_not_run_says_so(make_service, hermetic_machine, held)
     why = {"bench": "a speed test was running", "load": "another load or stop is in progress"}[held]
     assert {g["load_test_skipped"] for g in svc.node_gpu_health(probe=False)["gpus"]} == {why}
     assert [l["args"]["skipped"] for l in svc.audit.tail(10) if l["action"] == "gpu_load_test"] == [why, why]
+
+
+@pytest.mark.parametrize("cap, warned", [(120, False), (150, False), (190, True)])
+def test_a_cap_that_a_program_switches_may_have_several_values(tmp_path, cap, warned):
+    make_gpu(tmp_path, busy=0, cap=cap)
+    report = health(tmp_path, expected={"43:00.0": {"power_cap_w": [120, 150]}}).report()
+    assert [f["message"] for f in report["findings"] if "declared 120 or 150 W" in f["message"]] == [f["message"] for f in report["findings"]]
+    assert bool(report["findings"]) is warned
+
+
+def test_the_graphics_of_the_processor_has_no_link_to_judge(tmp_path):
+    make_gpu(tmp_path, busy=0, width=0)
+    (tmp_path / "bus/pci/devices/0000:43:00.0/max_link_width").write_text("255\n")
+    report = health(tmp_path).report()
+    assert report["findings"] == [] and report["gpus"][0]["link"]["width"] is None and report["gpus"][0]["link"]["max_width"] is None

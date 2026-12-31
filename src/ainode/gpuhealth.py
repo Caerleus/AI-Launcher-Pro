@@ -36,7 +36,7 @@ _EXPECTED_KEYS = {"power_cap_w", "perf_level", "link_speed", "link_width"}
 @dataclass(frozen=True)
 class Expected:
     """What the owner says one card should be: any field left out is not checked."""
-    power_cap_w: int | None = None
+    power_cap_w: int | tuple[int, ...] | None = None      # several when a program changes it: each of them is fine
     perf_level: str | None = None
     link_speed: float | None = None          # GT/s (2.5, 5.0, 8.0, 16.0)
     link_width: int | None = None
@@ -104,13 +104,14 @@ def parse_settings(raw) -> GpuHealthSettings:
         if not isinstance(spec, dict) or set(spec) - _EXPECTED_KEYS:
             raise ValueError(f"gpu_health.expected.{addr} must be a mapping with only {', '.join(sorted(_EXPECTED_KEYS))}")
         cap, level, speed, width = spec.get("power_cap_w"), spec.get("perf_level"), spec.get("link_speed"), spec.get("link_width")
-        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= 1000):
-            raise ValueError(f"gpu_health.expected.{addr}.power_cap_w must be a whole number of watts between 1 and 1000")
+        caps = cap if isinstance(cap, list) else [cap]
+        if cap is not None and (not caps or any(isinstance(w, bool) or not isinstance(w, int) or not 1 <= w <= 1000 for w in caps)):
+            raise ValueError(f"gpu_health.expected.{addr}.power_cap_w must be a whole number of watts between 1 and 1000, or a list of them")
         if level is not None and level not in PERF_LEVELS:
             raise ValueError(f"gpu_health.expected.{addr}.perf_level must be one of {', '.join(PERF_LEVELS)}")
         if width is not None and (isinstance(width, bool) or not isinstance(width, int) or width not in (1, 2, 4, 8, 16)):
             raise ValueError(f"gpu_health.expected.{addr}.link_width must be 1, 2, 4, 8 or 16")
-        expected[normalise_address(addr)] = Expected(cap, level, _gt(speed) if speed is not None else None, width)
+        expected[normalise_address(addr)] = Expected(tuple(cap) if isinstance(cap, list) else cap, level, _gt(speed) if speed is not None else None, width)
     return GpuHealthSettings(**values, expected=expected, load_test=parse_load_test(raw.get("load_test")))
 
 
@@ -179,6 +180,11 @@ def read_card(base: Path) -> dict:
             "link": read_link(base)}
 
 
+def _width(path: Path) -> int | None:
+    """Lanes of a link. A graphics chip inside the processor has no link and says 0 or 255: None."""
+    return w if (w := _int(path)) in (1, 2, 4, 8, 12, 16, 32) else None
+
+
 def read_link(base: Path) -> dict:
     """The link in the slot (not the one inside a card that carries its own switch) and the most it can be: the lower of what the card and the port it is plugged into can do."""
     card, port = gpuid.slot_link(base)
@@ -187,7 +193,7 @@ def read_link(base: Path) -> dict:
         return min((v for d in (card, port) if d is not None and (v := reader(d / name)) is not None), default=None)
     speed = lambda path: _gt_or_none(_read(path))                                    # noqa: E731
     return {"device": card.name, "speed_gt": speed(card / "current_link_speed"), "max_speed_gt": most("max_link_speed", speed),
-            "width": _int(card / "current_link_width"), "max_width": most("max_link_width", _int)}
+            "width": _width(card / "current_link_width"), "max_width": most("max_link_width", _width)}
 
 
 def _gt_or_none(text: str | None) -> float | None:
@@ -359,9 +365,11 @@ class GpuHealth:
                         "Setting the level or the cap again does not free it: power the machine off completely (power cable out) and start it again")
             exp, power, link = s.expected.get(a), c["power"], c["link"]
             if power["cap_w"] is not None:
-                if exp and exp.power_cap_w is not None and abs(power["cap_w"] - exp.power_cap_w) > 1:
-                    add(a, "warn", "power_cap", f"power cap {power['cap_w']:g} W, declared {exp.power_cap_w} W (a cap set by hand is lost at reboot: apply it again)")
-                elif not (exp and exp.power_cap_w is not None) and power["default_w"] is not None and power["cap_w"] < power["default_w"] - 1:
+                declared = exp.power_cap_w if exp else None
+                caps = declared if isinstance(declared, tuple) else (declared,)
+                if declared is not None and all(abs(power["cap_w"] - w) > 1 for w in caps):
+                    add(a, "warn", "power_cap", f"power cap {power['cap_w']:g} W, declared {' or '.join(map(str, caps))} W (a cap set by hand is lost at reboot: apply it again)")
+                elif declared is None and power["default_w"] is not None and power["cap_w"] < power["default_w"] - 1:
                     add(a, "warn", "power_cap", f"power cap {power['cap_w']:g} W is under the card's default {power['default_w']:g} W and gpu_health.expected does not declare it")
             if c["perf_level"] is not None:
                 want = exp.perf_level if exp and exp.perf_level else "auto"

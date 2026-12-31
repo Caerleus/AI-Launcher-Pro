@@ -145,7 +145,12 @@ class RocmBackend(GpuBackend):
             return {"available": False, "reason": f"{', '.join(self.config.gpus[card])} matches no GPU of this machine", **_EMPTY}
         else:
             number, name = rows.get(address), address
-        return {"available": True, **_EMPTY, **table[number]} if number in table else {"available": False, "reason": f"rocm-smi does not list {name}", **_EMPTY}
+        if number not in table:
+            return {"available": False, "reason": f"rocm-smi does not list {name}", **_EMPTY}
+        row = {**_EMPTY, **table[number]}
+        if row["power_w"] is None and rows:                     # newer kernels give no average power, the only one an older rocm-smi knows
+            row["power_w"] = (read_sysfs_gpu(self.sys_root, self.config.gpus[card]) or _EMPTY)["power_w"]
+        return {"available": True, **row}
 
     def doctor(self, cards):
         checks = []
