@@ -47,7 +47,7 @@ def test_a_busy_card_with_clocks_stuck_low_is_crit(tmp_path):
     make_gpu(tmp_path, sclk=808, mclk=350, busy=99)
     r = health(tmp_path).report()
     assert r["level"] == "crit" and checks(r, "0000:43:00.0") == {"clocks_stuck": "crit"}
-    assert "power the machine off completely" in r["findings"][0]["message"]
+    assert "Power the machine off completely" in r["findings"][0]["message"]
 
 
 def test_a_busy_card_at_its_top_clocks_is_ok(tmp_path):
@@ -56,6 +56,17 @@ def test_a_busy_card_at_its_top_clocks_is_ok(tmp_path):
     assert r["level"] == "ok" and r["gpus"][0]["findings"] == [] and r["gpus"][0]["card"] == "card0"
     assert r["gpus"][0]["profile"] == "BOOTUP_DEFAULT"
     assert r["gpus"][0]["clocks"]["sclk"] == {"mhz": 1700, "max_mhz": 1802, "pct": 94}      # the reading is really taken, not skipped
+
+
+def test_a_low_core_floor_still_sees_a_stuck_card_by_its_memory_and_gives_the_cards_own_advice(tmp_path):
+    advice = "look at the guardian first"
+    settings = {"clock_min_pct": 45, "expected": {"43:00.0": {"stuck_advice": advice}}}
+    make_gpu(tmp_path, sclk=1000, mclk=1000, sclk_levels=(808, 1000, SCLK_TOP))      # only the core is held down by the power cap
+    assert health(tmp_path, **settings).report()["level"] == "ok"
+    make_gpu(tmp_path, sclk=1000, mclk=350, sclk_levels=(808, 1000, SCLK_TOP))
+    r = health(tmp_path, **settings).report()
+    assert checks(r, "0000:43:00.0") == {"clocks_stuck": "crit"}
+    assert r["findings"][0]["message"].endswith(advice) and "power cable" not in r["findings"][0]["message"]
 
 
 def test_an_idle_card_at_its_lowest_state_is_not_judged(tmp_path):
@@ -138,7 +149,7 @@ def test_a_machine_without_gpus_or_with_the_check_off_says_so(tmp_path):
 
 @pytest.mark.parametrize("bad", [{"clock_min_pct": 0}, {"clock_min_pct": True}, {"nope": 1}, {"enabled": "yes"}, {"confirm_samples": 5, "history": 3},
                                  {"expected": {"43:00": {}}}, {"expected": {"43:00.0": {"perf_level": "fast"}}}, {"expected": {"43:00.0": {"x": 1}}},
-                                 {"expected": {"43:00.0": {"link_width": 3}}}, {"expected": {"43:00.0": {"power_cap_w": []}}}, {"expected": {"43:00.0": {"power_cap_w": [150, "x"]}}}, {"probe_interval_seconds": 99}, "text"])
+                                 {"expected": {"43:00.0": {"link_width": 3}}}, {"expected": {"43:00.0": {"power_cap_w": []}}}, {"expected": {"43:00.0": {"stuck_advice": " "}}}, {"expected": {"43:00.0": {"power_cap_w": [150, "x"]}}}, {"probe_interval_seconds": 99}, "text"])
 def test_bad_settings_are_refused_with_a_reason(bad):
     with pytest.raises(ValueError):
         gpuhealth.parse_settings(bad)
@@ -183,7 +194,7 @@ def test_the_cli_prints_the_finding_and_exits_with_the_level(tmp_path, capsys, m
     monkeypatch.setattr(gpuhealth, "GpuHealth", lambda sys, settings, base_dir=None, no_read=(): real(tmp_path, settings, sleep=lambda s: None, base_dir=base_dir))
     assert cli.main(["gpu-health", "--config", str(tmp_path / "missing.yaml")]) == 2
     out = capsys.readouterr().out
-    assert "0000:43:00.0" in out and "CRIT" in out and "power the machine off completely" in out
+    assert "0000:43:00.0" in out and "CRIT" in out and "Power the machine off completely" in out
 
 
 def test_probe_false_judges_from_the_readings_already_taken_and_waits_for_nothing(tmp_path):

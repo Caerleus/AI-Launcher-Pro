@@ -126,6 +126,7 @@ health_interval_seconds: 2
 #   aer_warn: 20                # correctable PCIe errors since the node started, from which a card is warn
 #   expected:
 #     "43:00.0": {power_cap_w: 160, perf_level: auto, link_speed: 8.0, link_width: 16}     # any of the four may be left out; power_cap_w: [120, 150] when a program switches between them
+#     # stuck_advice: "..."    (same place, per card) replaces the general advice shown when that card is stuck, for a card that something else on the machine frees
 #   # The load test: an idle card sits at its lowest clocks, so only a short job shows a stuck card. The node runs it once, `start_delay_seconds` after it starts (a reboot of the
 #   # machine too), on each card no model is using, one at a time (`docker run` with that card's devices, no network), reads the clocks every second and removes the container.
 #   # A card whose clocks stay low under load is crit (its verdict stays in node_gpu_health until the next run); the job's speed is kept as the card's best in baseline_file

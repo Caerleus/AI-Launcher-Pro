@@ -30,7 +30,8 @@ from .gpucanary import Baseline, LoadTestSettings, compare_siblings, judge_sampl
 PERF_LEVELS = ("auto", "low", "high", "manual", "profile_standard", "profile_min_sclk", "profile_min_mclk", "profile_peak")
 _SETTING_KEYS = {"enabled", "clock_min_pct", "mem_clock_min_pct", "busy_min_pct", "confirm_samples", "sibling_pct", "probe_interval_seconds",
                  "history", "aer_warn", "expected", "load_test"}
-_EXPECTED_KEYS = {"power_cap_w", "perf_level", "link_speed", "link_width"}
+_EXPECTED_KEYS = {"power_cap_w", "perf_level", "link_speed", "link_width", "stuck_advice"}
+_STUCK_ADVICE = "Power the machine off completely (power cable out) and start it again"
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class Expected:
     perf_level: str | None = None
     link_speed: float | None = None          # GT/s (2.5, 5.0, 8.0, 16.0)
     link_width: int | None = None
+    stuck_advice: str | None = None          # what to do when this card is stuck, instead of the general advice
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,11 @@ def parse_settings(raw) -> GpuHealthSettings:
             raise ValueError(f"gpu_health.expected.{addr}.perf_level must be one of {', '.join(PERF_LEVELS)}")
         if width is not None and (isinstance(width, bool) or not isinstance(width, int) or width not in (1, 2, 4, 8, 16)):
             raise ValueError(f"gpu_health.expected.{addr}.link_width must be 1, 2, 4, 8 or 16")
-        expected[normalise_address(addr)] = Expected(tuple(cap) if isinstance(cap, list) else cap, level, _gt(speed) if speed is not None else None, width)
+        advice = spec.get("stuck_advice")
+        if advice is not None and (not isinstance(advice, str) or not advice.strip()):
+            raise ValueError(f"gpu_health.expected.{addr}.stuck_advice must be a text")
+        expected[normalise_address(addr)] = Expected(tuple(cap) if isinstance(cap, list) else cap, level, _gt(speed) if speed is not None else None, width,
+                                                     advice.strip() if advice else None)
     return GpuHealthSettings(**values, expected=expected, load_test=parse_load_test(raw.get("load_test")))
 
 
@@ -362,7 +368,7 @@ class GpuHealth:
                     add(a, "crit", "clocks_stuck", f"busy ({recent[-1]['busy_pct']}%) but the {' and '.join(low)} clock stays low: "
                         f"sclk {clocks.get('sclk', {}).get('mhz')} / mclk {clocks.get('mclk', {}).get('mhz')} MHz "
                         f"(top {clocks.get('sclk', {}).get('max_mhz')} / {clocks.get('mclk', {}).get('max_mhz')}); the card runs at a fraction of its speed. "
-                        "Setting the level or the cap again does not free it: power the machine off completely (power cable out) and start it again")
+                        + self._stuck_advice(a, f"Setting the level or the cap again does not free it. {_STUCK_ADVICE}"))
             exp, power, link = s.expected.get(a), c["power"], c["link"]
             if power["cap_w"] is not None:
                 declared = exp.power_cap_w if exp else None
@@ -405,6 +411,10 @@ class GpuHealth:
                         add(c["address"], "warn", "slower_than_siblings", f"core clock {mine} MHz while the same model on {', '.join(o['address'] for o in members if o is not c)} runs at {median} MHz")
         return found
 
+    def _stuck_advice(self, address: str, general: str = _STUCK_ADVICE) -> str:
+        exp = self.settings.expected.get(address)
+        return exp.stuck_advice if exp and exp.stuck_advice else general
+
     def _load_test_findings(self, a: str, add) -> None:
         r = self.load_results.get(a)
         if r is None:
@@ -413,7 +423,7 @@ class GpuHealth:
             add(a, "warn", "load_test_failed", f"the load test could not run: {r['error']}")
         elif r["stuck"]:
             clocks = " and ".join(f"the {n} clock stayed at {r[k]:g}%" for n, k in (("core", "sclk_pct_median"), ("memory", "mclk_pct_median")) if r[k] is not None)
-            add(a, "crit", "load_test_stuck", f"under the load test ({r['loaded']} of {r['readings']} readings busy) {clocks} of the top state: the card runs at a fraction of its speed. Power the machine off completely (power cable out) and start it again")
+            add(a, "crit", "load_test_stuck", f"under the load test ({r['loaded']} of {r['readings']} readings busy) {clocks} of the top state: the card runs at a fraction of its speed. {self._stuck_advice(a)}")
         elif r["unknown"] == "not_loaded":
             add(a, "warn", "load_test_not_loaded", f"the load test did not load the card ({r['loaded']} of {r['readings']} readings busy): its clocks could not be judged")
         lt = self.settings.load_test
